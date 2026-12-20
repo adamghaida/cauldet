@@ -266,13 +266,18 @@ async function marketView(id) {
     const preview = h("div", {class: "preview"}), err = h("div", {class: "err"});
     const go = h("button", {class: "primary", style: "width:100%"}, state.action === "buy" ? "Buy " : "Sell ", state.side.toUpperCase());
     const [qs, qo] = state.side === "yes" ? [m.q_yes, m.q_no] : [m.q_no, m.q_yes];
+    // The most a buy can spend before this side hits 99%; a bigger buy fills that far (the server does the same).
+    const fits = cost(m.b, qo + Math.log(99) * m.b, qo) - cost(m.b, qs, qo);
     const update = () => {
       const v = parseFloat(input.value);
       err.textContent = "";
       if (!(v > 0)) { preview.replaceChildren(); return; }
       if (state.action === "buy") {
-        const s = sharesFor(m.b, qs, qo, v);
-        preview.replaceChildren("You get ", h("b", null, sh(s) + " shares"), " at an average of " + (v / s).toFixed(2) +
+        if (fits < 0.01) { preview.replaceChildren(state.side.toUpperCase() + " is already at 99%, so there's nothing left to buy."); return; }
+        const spend = Math.min(v, fits), s = sharesFor(m.b, qs, qo, spend);
+        preview.replaceChildren(
+          spend < v && ["Only ", h("b", null, cr(spend) + " cr"), " fits before " + state.side.toUpperCase() + " hits 99%; the rest stays in your balance. "],
+          "You get ", h("b", null, sh(s) + " shares"), " at an average of " + (spend / s).toFixed(2) +
           " cr. Pays ", h("b", null, cr(s) + " cr"), " if " + state.side.toUpperCase() + ".");
       } else {
         const s = Math.min(v, held);
@@ -301,7 +306,9 @@ async function marketView(id) {
         h("button", {class: "yes" + (state.side === "yes" ? " on" : ""), onclick: () => set({side: "yes"})}, "YES " + Math.round(m.p_yes * 100) + "%"),
         h("button", {class: "no" + (state.side === "no" ? " on" : ""), onclick: () => set({side: "no"})}, "NO " + Math.round((1 - m.p_yes) * 100) + "%")),
       input,
-      h("div", {class: "hint"}, state.action === "buy" ? "Balance: " + cr(user.balance) + " cr"
+      h("div", {class: "hint"}, state.action === "buy"
+        ? ["Balance: " + cr(user.balance) + " cr. ", fits >= 1 && user.balance >= 1 && h("button", {class: "link",
+            onclick: () => { input.value = Math.floor(Math.min(user.balance, fits) * 100) / 100; update(); }}, "Max")]
         : ["You hold " + sh(held) + " " + state.side.toUpperCase() + " shares. ",
            held > 0 && h("button", {class: "link", onclick: () => { input.value = held; update(); }}, "Sell all")]),
       preview, go, err);

@@ -6,6 +6,7 @@
 const START_BALANCE = 1000;   // credits every new account gets
 const LIQUIDITY = 100;        // LMSR "b": higher = prices move less per credit
 const PRICE_FLOOR = 0.01;     // a buy can't push the chance of YES below 1% or above 99%
+const EDGE = Math.log((1 - PRICE_FLOOR) / PRICE_FLOOR); // how far ahead one side's shares are at that limit, in units of b
 
 class ApiError extends Error {
   constructor(code, message) { super(message); this.code = code; }
@@ -270,7 +271,11 @@ async function trade(ctx, id, data) {
     if (action === "buy") {
       if (amount < 1) throw new ApiError(400, "Minimum buy is 1 credit.");
       if (amount > balance + 1e-9) throw new ApiError(400, "You don't have that many credits.");
-      const credits = Math.min(amount, balance);
+      // Markets are thin, so one person could otherwise slam a price to 0% or 100% with a single buy.
+      // A buy that is too big fills as far as the 99% line; the rest of the credits stay with the buyer.
+      const fits = lmsrCost(m.b, qOther + EDGE * m.b, qOther) - lmsrCost(m.b, qSide, qOther);
+      if (fits < 0.01) throw new ApiError(400, `${side.toUpperCase()} is already at 99%, so there's nothing left to buy.`);
+      const credits = Math.min(amount, balance, fits);
       deltaShares = sharesForCredits(m.b, qSide, qOther, credits);
       deltaBalance = -credits;
     } else {
@@ -283,11 +288,6 @@ async function trade(ctx, id, data) {
     qSide += deltaShares;
     const [qYes, qNo] = side === "yes" ? [qSide, qOther] : [qOther, qSide];
     const pAfter = priceYes(m.b, qYes, qNo);
-    // Markets are thin, so without this one person can slam a price to 0% or 100% with a single buy.
-    // Selling is always allowed, so nobody gets stuck in a position.
-    if (action === "buy" && (side === "yes" ? pAfter > 1 - PRICE_FLOOR : pAfter < PRICE_FLOOR)) {
-      throw new ApiError(400, `That would push the chance of YES ${side === "yes" ? "above 99%" : "below 1%"}. Try a smaller amount.`);
-    }
 
     // One atomic batch: it all applies, or (stale market / not enough funds) none of it does.
     await db.batch([
@@ -299,7 +299,8 @@ async function trade(ctx, id, data) {
       db.prepare("INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .bind(uid, id, side, deltaShares, -deltaBalance, pAfter, now()),
     ]);
-    return {shares: deltaShares, credits: -deltaBalance, p_yes: pAfter};
+    return {shares: deltaShares, credits: -deltaBalance, p_yes: pAfter,
+            unspent: action === "buy" ? Math.max(0, amount + deltaBalance) : 0};
   });
 }
 

@@ -355,6 +355,20 @@ async function leaderboard(ctx) {
   return {leaderboard: await ranking(ctx.db), start_balance: START_BALANCE};
 }
 
+// Admin only: every account with its email. Emails are shown to nobody else.
+async function adminUsers(ctx) {
+  if (!ctx.user.is_admin) throw new ApiError(403, "Only the admin can see this.");
+  const [{results}, board] = [await ctx.db.prepare(
+    `SELECT u.id, u.name, u.email, u.is_admin, u.created,
+            (SELECT COUNT(*) FROM trades t WHERE t.user_id = u.id) AS trades,
+            (SELECT MAX(ts) FROM trades t WHERE t.user_id = u.id) AS last_trade,
+            (SELECT COUNT(*) FROM group_members gm WHERE gm.user_id = u.id) AS groups
+     FROM users u ORDER BY u.created`).all(), await ranking(ctx.db)];
+  const worth = new Map(board.map(r => [r.id, r]));
+  return {users: results.map(u => ({...u, is_admin: !!u.is_admin,
+    balance: worth.get(u.id).balance, net_worth: worth.get(u.id).net_worth}))};
+}
+
 // ---- groups -------------------------------------------------------------------
 
 const GROUP_SELECT = `
@@ -467,6 +481,7 @@ const ROUTES = [ // method, path pattern, handler, who
   ["POST", /^\/api\/markets\/(\d+)\/resolve$/, resolve, ACCOUNT],
   ["GET", /^\/api\/portfolio$/, portfolio, ACCOUNT],
   ["GET", /^\/api\/leaderboard$/, leaderboard, PUBLIC],
+  ["GET", /^\/api\/admin\/users$/, adminUsers, ACCOUNT],
   ["GET", /^\/api\/groups$/, listGroups, PUBLIC],
   ["POST", /^\/api\/groups$/, createGroup, ACCOUNT],
   ["GET", /^\/api\/groups\/(\d+)$/, groupDetail, PUBLIC],

@@ -29,6 +29,8 @@ Carnegie Mellon University.
 - **Resolution.** The admin resolves each market; every winning share pays one
   credit. The first person to join is the admin. A group's owner can also
   resolve that group's markets.
+- **People page.** The admin can see every account with its email. Nobody
+  else sees anyone's email.
 - **Portfolio and leaderboard.** Everyone starts with 1,000 credits and is
   ranked by cash plus open positions at current prices.
 

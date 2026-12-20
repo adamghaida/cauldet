@@ -276,7 +276,7 @@ async function marketView(id) {
         if (fits < 0.01) { preview.replaceChildren(state.side.toUpperCase() + " is already at 99%, so there's nothing left to buy."); return; }
         const spend = Math.min(v, fits), s = sharesFor(m.b, qs, qo, spend);
         preview.replaceChildren(
-          spend < v && ["Only ", h("b", null, cr(spend) + " cr"), " fits before " + state.side.toUpperCase() + " hits 99%; the rest stays in your balance. "],
+          ...(spend < v ? ["Only ", h("b", null, cr(spend) + " cr"), " fits before " + state.side.toUpperCase() + " hits 99%; the rest stays in your balance. "] : []),
           "You get ", h("b", null, sh(s) + " shares"), " at an average of " + (spend / s).toFixed(2) +
           " cr. Pays ", h("b", null, cr(s) + " cr"), " if " + state.side.toUpperCase() + ".");
       } else {
@@ -286,7 +286,7 @@ async function marketView(id) {
         const s = Math.min(v, held, room);
         const got = cost(m.b, qs, qo) - cost(m.b, qs - s, qo);
         preview.replaceChildren(
-          s < Math.min(v, held) && ["Only ", h("b", null, sh(s) + " shares"), " can be sold before " + other + " hits 99%; you keep the rest. "],
+          ...(s < Math.min(v, held) ? ["Only ", h("b", null, sh(s) + " shares"), " can be sold before " + other + " hits 99%; you keep the rest. "] : []),
           "You receive ", h("b", null, sh(got) + " cr"), " for " + sh(s) + " shares.");
       }
     };

@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS markets (
     status TEXT NOT NULL DEFAULT 'open', outcome TEXT,
     closes_at REAL NOT NULL, created REAL NOT NULL, resolved_at REAL,
     version INTEGER NOT NULL DEFAULT 0,
-    outcomes_json TEXT,
+    outcomes_json TEXT, void_reason TEXT,
     group_id INTEGER);  -- NULL = a campus-wide market
 CREATE TABLE IF NOT EXISTS positions (
     user_id INTEGER NOT NULL, market_id INTEGER NOT NULL,

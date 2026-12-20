@@ -6,14 +6,14 @@ type ListedOutcome = Outcome & {price: number};
 interface User { id: number; name: string; email: string; balance: number; is_admin: boolean; notify: boolean; anonymous_mode: boolean; }
 interface GroupRef { id: number; name: string; is_private: boolean; }
 interface Market {
-  id: number; question: string; description: string; creator: string; status: "open" | "resolved"; outcome: string | null;
-  closes_at: number; created: number; b: number; outcomes: ListedOutcome[]; type: "binary" | "multi"; volume: number; traders: number;
+  id: number; question: string; description: string; creator: string; status: "open" | "resolved" | "void"; outcome: string | null;
+  closes_at: number; created: number; resolved_at: number | null; void_reason: string | null; b: number; outcomes: ListedOutcome[]; type: "binary" | "multi"; volume: number; traders: number;
   group: GroupRef | null;
 }
 interface PricePoint { ts: number; prices: number[]; }
 interface Trade { name: string | null; side: string; shares: number; credits: number; ts: number; }
 type Position = Record<string, number>;
-interface Holding { market_id: number | null; question: string; status: "open" | "resolved"; outcome_id: string;
+interface Holding { market_id: number | null; question: string; status: "open" | "resolved" | "void"; outcome_id: string;
   outcome_name: string; shares: number; price: number; value: number; cost: number; pnl: number; }
 interface Ranked { id: number; name: string; balance: number; net_worth: number; }
 type GroupMode = "public" | "private" | "invite" | "passcode";
@@ -92,6 +92,7 @@ const isClosed = (m: Market): boolean => m.status === "open" && m.closes_at * 10
 const OUTCOME = (m: Market, id = m.outcome): string => m.outcomes.find(o => o.id === id)?.name ?? "";
 
 function statusTag(m: Market): HTMLElement | null {
+  if (m.status === "void") return h("span", {class: "tag closed"}, "Voided");
   if (m.status === "resolved") return h("span", {class: "tag " + m.outcome}, "Resolved " + OUTCOME(m));
   if (isClosed(m)) return h("span", {class: "tag closed"}, "Closed, awaiting resolution");
   return null;
@@ -136,7 +137,7 @@ function segmented(label: string, labels: string[], change: (index: number) => v
       const right = width - left - button.offsetWidth;
       indicator.style.width = width + "px";
       indicator.style.transition = animate
-        ? `--edge-left var(--move) var(--ease-out) ${next > selected ? 38 : 0}ms, --edge-right var(--move) var(--ease-out) ${next < selected ? 38 : 0}ms`
+        ? `--edge-left var(--move) var(--spring) ${next > selected ? 38 : 0}ms, --edge-right var(--move) var(--spring) ${next < selected ? 38 : 0}ms`
         : "none";
       indicator.style.setProperty("--edge-left", left + "px");
       indicator.style.setProperty("--edge-right", right + "px");
@@ -144,7 +145,10 @@ function segmented(label: string, labels: string[], change: (index: number) => v
     }
     selected = next;
   }
-  const observer = new ResizeObserver(() => select(selected));
+  const observer = new ResizeObserver(() => {
+    if (group.isConnected) select(selected);
+    else observer.disconnect();
+  });
   observer.observe(group);
   return group;
 }
@@ -153,9 +157,9 @@ function marketCard(m: Market, inGroup = false): HTMLElement {
   return h("a", {href: "#/m/" + m.id, class: "card mkt"},
     h("div", {class: "q"}, m.question),
     h("div", {class: "row"}, statusTag(m),
-      m.status !== "resolved" && m.outcomes.slice(0, 3).map(o =>
+      m.status === "open" && (m.type === "multi" ? [...m.outcomes].sort((a, b) => b.price - a.price) : m.outcomes).slice(0, 3).map(o =>
         h("span", {class: "tag " + o.id}, o.name + " " + pct(o.price))),
-      m.status !== "resolved" && m.outcomes.length > 3 && h("span", {class: "meta"}, "+" + (m.outcomes.length - 3) + " outcomes")),
+      m.status === "open" && m.outcomes.length > 3 && h("span", {class: "meta"}, "+" + (m.outcomes.length - 3) + " outcomes")),
     h("div", {class: "meta"}, (m.group && !inGroup ? m.group.name + " · " : "") +
       cr(m.volume) + " cr volume · " + m.traders + " trader" + (m.traders === 1 ? "" : "s") +
       (m.status === "open" ? " · closes " + when(m.closes_at) : "")));
@@ -185,12 +189,16 @@ async function marketsView(): Promise<HTMLElement> {
   const search = h("input", {type: "search", placeholder: "Search markets", "aria-label": "Search markets"});
   const sort = h("select", {"aria-label": "Sort markets"}, h("option", {value: "new"}, "Newest"),
     h("option", {value: "volume"}, "Most traded"), h("option", {value: "close"}, "Closing soon"));
+  const groups = Array.from(new Map(markets.flatMap(m => m.group ? [[m.group.id, m.group.name] as const] : [])));
+  const category = h("select", {"aria-label": "Market community"}, h("option", {value: ""}, "All communities"),
+    h("option", {value: "campus"}, "Campus-wide"), groups.map(([id, name]) => h("option", {value: id}, name)));
   const list = h("div", {"aria-live": "polite"});
   let selected = 0;
   function update() {
     const query = search.value.trim().toLocaleLowerCase();
-    const rows = markets.filter(m => (!selected || selected === (m.status === "resolved" ? 3 : isClosed(m) ? 2 : 1))
-      && [m.question, m.description, m.group?.name].some(value => value?.toLocaleLowerCase().includes(query)));
+    const rows = markets.filter(m => (!selected || selected === (m.status !== "open" ? 3 : isClosed(m) ? 2 : 1))
+      && (!category.value || (m.group ? String(m.group.id) : "campus") === category.value)
+      && [m.question, m.description, m.group?.name, ...m.outcomes.map(o => o.name)].some(value => value?.toLocaleLowerCase().includes(query)));
     rows.sort((a, b) => sort.value === "volume" ? b.volume - a.volume
       : sort.value === "close" ? a.closes_at - b.closes_at : b.created - a.created);
     list.replaceChildren(rows.length ? h("div", {class: "grid"}, rows.map(m => marketCard(m)))
@@ -198,19 +206,20 @@ async function marketsView(): Promise<HTMLElement> {
   }
   search.addEventListener("input", update);
   sort.addEventListener("change", update);
+  category.addEventListener("change", update);
   update();
   return h("div", null,
     h("div", {class: "head"}, h("h1", null, "Markets"),
       user && h("a", {href: "#/new", class: "btn primary"}, "New market")),
-    h("div", {class: "filters"}, search, sort, segmented("Market status", ["All", "Open", "Closed", "Resolved"], index => { selected = index; update(); })),
+    h("div", {class: "filters"}, search, category, sort, segmented("Market status", ["All", "Open", "Closed", "Settled"], index => { selected = index; update(); })),
     list);
 }
 
-function chart(history: PricePoint[], index: number, name: string): SVGElement {
+function chart(history: PricePoint[], index: number, name: string, end: number): SVGElement {
   const W = 620, H = 200, L = 34, R = 8, T = 10, B = 22;
   const points = history.map(point => ({ts: point.ts, p: point.prices[index]!}));
   const first = points[0]!;
-  const last = {ts: Date.now() / 1000, p: points.at(-1)!.p};
+  const last = {ts: Math.max(end, points.at(-1)!.ts), p: points.at(-1)!.p};
   const pts = points.concat([last]);
   const t0 = first.ts, span = Math.max(1, last.ts - t0);
   const x = (ts: number) => L + (ts - t0) / span * (W - L - R), y = (p: number) => T + (1 - p) * (H - T - B);
@@ -224,7 +233,7 @@ function chart(history: PricePoint[], index: number, name: string): SVGElement {
   svg.append(svgEl("path", {d, fill: "none", stroke: "var(--accent)", "stroke-width": 1.5, "stroke-linejoin": "round"}));
   svg.append(svgEl("circle", {cx: x(last.ts), cy: y(last.p), r: 3.5, fill: "var(--accent)"}));
   svg.append(svgEl("text", {x: L, y: H - 5}, when(t0)));
-  svg.append(svgEl("text", {x: W - R, y: H - 5, "text-anchor": "end"}, "now"));
+  svg.append(svgEl("text", {x: W - R, y: H - 5, "text-anchor": "end"}, when(last.ts)));
   return svg;
 }
 
@@ -240,7 +249,7 @@ async function marketView(id: string): Promise<HTMLElement> {
     const outcome = m.outcomes[state.index]!;
     graph.replaceChildren(h("div", {class: "head"},
       h("div", {class: "pct"}, pct(outcome.price), h("small", null, outcome.name)), statusTag(m)),
-      chart(history, state.index, outcome.name));
+      chart(history, state.index, outcome.name, m.resolved_at ?? Math.min(Date.now() / 1000, m.closes_at)));
   }
   drawChart();
   const selector = m.outcomes.length <= 3
@@ -265,7 +274,7 @@ async function marketView(id: string): Promise<HTMLElement> {
     if (!tradable) {
       controls.replaceChildren(h("h2", null, "Trading closed"),
         h("p", {class: "meta"}, m.status === "resolved" ? "This market resolved " + OUTCOME(m) + ". Winning shares paid 1 credit each."
-          : "Waiting for this market to be resolved."));
+          : m.status === "void" ? `Voided. Each share paid ${sh(1 / m.outcomes.length)} cr. ${m.void_reason ?? ""}` : "Waiting for this market to be resolved."));
       return;
     }
     if (!user) {
@@ -287,7 +296,15 @@ async function marketView(id: string): Promise<HTMLElement> {
       err.textContent = "";
       go.disabled = submitting || !Number.isFinite(v) || (state.action === "buy" ? v < 1 || v > me.balance || fits < .01
         : v < .01 || v > held + 1e-6 || room < .01);
-      if (!(v > 0)) { preview.replaceChildren(); return; }
+      if (!Number.isFinite(v) || v <= 0) { preview.replaceChildren(); return; }
+      if (state.action === "buy" && (v < 1 || v > me.balance)) {
+        preview.textContent = v < 1 ? "Enter at least 1 credit." : "Amount exceeds your available balance.";
+        return;
+      }
+      if (state.action === "sell" && (v < .01 || v > held + 1e-6)) {
+        preview.textContent = v < .01 ? "Enter at least 0.01 shares." : "Quantity exceeds your position.";
+        return;
+      }
       if (state.action === "buy") {
         if (fits < 0.01) { preview.replaceChildren(outcome.name + " is at the market price limit."); return; }
         const spend = Math.min(v, fits), s = sharesForCredits(m.b, outcome.price, spend);
@@ -335,19 +352,36 @@ async function marketView(id: string): Promise<HTMLElement> {
   }
   drawPanel();
 
-  const resolveCard = can_resolve && m.status === "open" && h("div", {class: "card"},
-    h("h2", null, "Resolve"),
-    h("p", {class: "meta", style: "margin-top:0"}, "Pays out every winning share and ends trading. This can't be undone."),
-    h("div", {class: "seg", style: "margin:0"}, m.outcomes.map(o =>
-      h("button", {onclick: async () => {
-        if (!confirm("Resolve this market " + o.name + "?")) return;
-        try { await api(`/markets/${id}/resolve`, {outcome: o.id}); user = (await api<{user: User | null}>("/me")).user; render(); }
-        catch (e) { alert(messageOf(e)); }
-      }}, "Resolve " + o.name))));
+  const reason = h("textarea", {rows: 2, required: true, maxlength: 500});
+  const resolutionStatus = h("p", {class: "err", role: "status"});
+  let resolving = false;
+  const settle = async (outcome: string, voidReason?: string) => {
+    if (resolving) return;
+    resolving = true;
+    try {
+      await api(`/markets/${id}/resolve`, {outcome, reason: voidReason});
+      user = (await api<{user: User | null}>("/me")).user;
+      void render();
+    } catch (e) { resolutionStatus.textContent = messageOf(e); }
+    finally { resolving = false; }
+  };
+  const resolveCard = can_resolve && m.status === "open" && h("section", {class: "card"},
+    h("h2", null, "Settlement"),
+    h("p", {class: "meta"}, "Settlement ends trading. Winning shares pay one credit each."),
+    h("div", {class: "seg"}, m.outcomes.map(o => h("button", {onclick: () => {
+      if (confirm("Resolve this market " + o.name + "?")) void settle(o.id);
+    }}, "Resolve " + o.name))),
+    h("details", null, h("summary", null, "Void market"),
+      h("form", {onsubmit: e => {
+        e.preventDefault();
+        if (confirm("Void this market and pay all shares equally?")) void settle("void", reason.value);
+      }}, h("p", {class: "meta"}, "Use for invalid markets. Every share pays an equal fraction of one credit."),
+      field("Void reason", reason), h("button", null, "Void and settle"))),
+    resolutionStatus);
 
   const shareUrl = location.origin + "/m/" + m.id;
   const share: HTMLButtonElement = h("button", {class: "link", onclick: async () => {
-    const line = m.status === "resolved" ? "Resolved " + OUTCOME(m) : m.type === "binary" ? pct(m.outcomes[0]!.price) + " chance of Yes" : m.outcomes.length + " outcomes";
+    const line = m.status === "void" ? "Voided" : m.status === "resolved" ? "Resolved " + OUTCOME(m) : m.type === "binary" ? pct(m.outcomes[0]!.price) + " chance of Yes" : m.outcomes.length + " outcomes";
     try {
       if (typeof navigator.share === "function") await navigator.share({title: m.question, text: m.question + " (" + line + ")", url: shareUrl});
       else { await navigator.clipboard.writeText(shareUrl); share.textContent = "Link copied"; setTimeout(() => share.textContent = "Share", 2000); }
@@ -370,7 +404,9 @@ async function marketView(id: string): Promise<HTMLElement> {
     } catch (e) { exportStatus.textContent = messageOf(e); }
     finally { download.disabled = false; }
   }}, "Export order book as CSV");
-  const menu = h("details", {class: "actions", onkeydown: e => {
+  const menu = h("details", {class: "actions", onfocusout: e => {
+    if (!menu.contains((e as FocusEvent).relatedTarget as Node | null)) menu.open = false;
+  }, onkeydown: e => {
     if ((e as KeyboardEvent).key === "Escape" && menu.open) {
       menu.open = false;
       menuButton.focus();
@@ -380,7 +416,7 @@ async function marketView(id: string): Promise<HTMLElement> {
     h("div", {class: "head"}, h("h1", {class: "q"}, m.question), menu),
     h("p", {class: "sub"}, m.group && [h("a", {href: "#/g/" + m.group.id, style: "text-decoration:underline;text-underline-offset:3px"}, m.group.name), " · "],
       "By " + m.creator + " · " + cr(m.volume) + " cr volume · " +
-      (m.status === "open" ? (isClosed(m) ? "closed " : "closes ") + when(m.closes_at) : "resolved"), " ", exportStatus),
+      (m.status === "open" ? (isClosed(m) ? "closed " : "closes ") + when(m.closes_at) : m.status === "void" ? "voided" : "resolved"), " ", exportStatus),
     h("div", {class: "two detail"},
       h("div", {class: "stack"},
         h("div", {class: "card market-chart"}, graph),
@@ -392,17 +428,21 @@ async function marketView(id: string): Promise<HTMLElement> {
             h("td", null, t.shares > 0 ? "bought " : "sold ", h("span", {class: "tag " + t.side}, OUTCOME(m, t.side))),
             h("td", {class: "num"}, sh(Math.abs(t.shares)) + " sh"),
             h("td", {class: "num"}, cr(Math.abs(t.credits)) + " cr"))))
-          : h("div", {class: "meta"}, "No trades yet."))),
+          : h("div", {class: "meta"}, "No trades yet.")), resolveCard),
       h("div", {class: "stack"},
         panel,
         m.outcomes.some(o => (position[o.id] ?? 0) > .005) && h("div", {class: "card"}, h("h2", null, "Your positions"),
           m.outcomes.filter(o => (position[o.id] ?? 0) > .005).map(o =>
-            h("div", null, h("span", {class: "tag " + o.id}, o.name), " " + sh(position[o.id]!) + " shares"))),
-        resolveCard)));
+            h("div", null, h("span", {class: "tag " + o.id}, o.name), " " + sh(position[o.id]!) + " shares"))))));
 }
 
+let fieldId = 0;
 function field(labelText: string, input: HTMLElement, hint?: string): HTMLElement {
-  return h("div", {class: "field"}, h("label", null, labelText), input, hint && h("div", {class: "hint"}, hint));
+  input.id ||= "field-" + ++fieldId;
+  const hintId = input.id + "-hint";
+  if (hint) input.setAttribute("aria-describedby", hintId);
+  return h("div", {class: "field"}, h("label", {for: input.id}, labelText), input,
+    hint && h("div", {class: "hint", id: hintId}, hint));
 }
 
 function joinView(): HTMLElement {

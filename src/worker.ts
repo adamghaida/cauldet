@@ -27,7 +27,7 @@ interface UserRow {
 interface MarketRow {
   id: number; question: string; description: string; creator_id: number; b: number; q_yes: number; q_no: number;
   outcomes_json: string | null;
-  status: "open" | "resolved"; outcome: string | null; closes_at: number; created: number; resolved_at: number | null;
+  status: "open" | "resolved" | "void"; outcome: string | null; void_reason: string | null; closes_at: number; created: number; resolved_at: number | null;
   version: number; group_id: number | null;
   creator: string; group_name: string | null; group_private: number | null; group_owner: number | null;
   volume: number; traders: number;
@@ -91,7 +91,7 @@ const TIME_ZONE = "Asia/Qatar";
 const dateText = (ts: number): string => new Date(ts * 1000).toLocaleDateString("en-US", {month: "short", day: "numeric", year: "numeric", timeZone: TIME_ZONE});
 
 // "Closes Jan 1, 2027", "Closed Jan 1, 2027" or "Resolved Dec 20, 2026".
-const deadlineText = (m: MarketRow): string => m.status === "resolved" ? `Resolved ${dateText(m.resolved_at ?? m.closes_at)}`
+const deadlineText = (m: MarketRow): string => m.status !== "open" ? `${m.status === "void" ? "Voided" : "Resolved"} ${dateText(m.resolved_at ?? m.closes_at)}`
   : `${m.closes_at <= now() ? "Closed" : "Closes"} ${dateText(m.closes_at)}`;
 
 // ---- identity: verify the token Cloudflare Access attaches to every request ----
@@ -193,6 +193,7 @@ function marketJson(m: MarketRow) {
   return {
     id: m.id, question: m.question, description: m.description, creator: m.creator,
     status: m.status, outcome: m.outcome, closes_at: m.closes_at, created: m.created, b: m.b,
+    resolved_at: m.resolved_at, void_reason: m.void_reason,
     type: m.outcomes_json ? "multi" : "binary",
     outcomes: outcomes.map((o, i) => ({...o, price: values[i]!})),
     q_yes: m.q_yes, q_no: m.q_no, p_yes: m.outcomes_json ? null : values[0],
@@ -297,7 +298,7 @@ async function marketDetail(ctx: Ctx, id: number) {
   const [record, hist, recent, pos] = await db.batch<MarketRow & Record<string, unknown>>([
     visibleMarket(db, id, uid),
     db.prepare(`SELECT ts, p, prices_json FROM (SELECT id, ts, p_yes_after AS p, prices_after_json AS prices_json FROM trades WHERE market_id = ?
-               ORDER BY id DESC LIMIT 1000) ORDER BY id`).bind(id),
+               ORDER BY id DESC LIMIT 1001) ORDER BY id`).bind(id),
     db.prepare(`SELECT CASE WHEN t.anonymous = 1 THEN NULL ELSE u.name END AS name,
                t.anonymous, t.side, t.shares, t.credits, t.ts FROM trades t
                JOIN users u ON u.id = t.user_id WHERE t.market_id = ? ORDER BY t.id DESC LIMIT 20`).bind(id),
@@ -311,8 +312,9 @@ async function marketDetail(ctx: Ctx, id: number) {
     market,
     can_resolve: !!ctx.user && (!!ctx.user.is_admin || m.group_owner === ctx.user.id),
     history: [
-      {ts: m.created, p: m.outcomes_json ? null : .5, prices: market.outcomes.map(() => 1 / market.outcomes.length)},
-      ...hist!.results.map(row => ({
+      ...(hist!.results.length <= 1000 ? [{ts: m.created, p: m.outcomes_json ? null : .5,
+        prices: market.outcomes.map(() => 1 / market.outcomes.length)}] : []),
+      ...hist!.results.slice(-1000).map(row => ({
         ts: row.ts, p: m.outcomes_json ? null : row.p,
         prices: typeof row.prices_json === "string" ? JSON.parse(row.prices_json) : [Number(row.p), 1 - Number(row.p)],
       })),
@@ -385,7 +387,7 @@ async function trade(ctx: Ctx, id: number, data: Body) {
 
   return withRetry(async () => {
     const m = await getMarket(db, id, uid);
-    if (m.status !== "open") throw new ApiError(400, "This market is resolved.");
+    if (m.status !== "open") throw new ApiError(400, "Trading has ended on this market.");
     if (m.closes_at <= now()) throw new ApiError(400, "Trading has closed on this market.");
     const outcomes = options(m), index = outcomes.findIndex(o => o.id === side);
     const choice = outcomes[index];
@@ -446,6 +448,8 @@ async function resolve(ctx: Ctx, id: number, data: Body) {
   const {db} = ctx, user = account(ctx);
   const outcome = data.outcome;
   if (typeof outcome !== "string") throw new ApiError(400, "Choose a winning outcome.");
+  const isVoid = outcome === "void";
+  const reason = isVoid ? textField(data, "reason", 1, 500, "Void reason") : null;
   return withRetry(async () => {
     const m = await getMarket(db, id, user.id);
     // The admin resolves campus-wide markets; a group's owner can also resolve that group's markets.
@@ -453,20 +457,18 @@ async function resolve(ctx: Ctx, id: number, data: Body) {
       throw new ApiError(403, m.group_id ? "Only the group's owner or the admin can resolve this." : "Only the admin can resolve markets.");
     }
     if (m.status !== "open") throw new ApiError(400, "Already resolved.");
-    if (!options(m).some(o => o.id === outcome)) throw new ApiError(400, "Unknown outcome.");
-    const payout = m.outcomes_json
-      ? db.prepare(`UPDATE users SET balance = balance + (SELECT shares FROM outcome_positions p
-          WHERE p.user_id = users.id AND p.market_id = ?1 AND p.outcome_id = ?2)
-        WHERE id IN (SELECT user_id FROM outcome_positions WHERE market_id = ?1 AND outcome_id = ?2)`).bind(id, outcome)
-      : db.prepare(`UPDATE users SET balance = balance + (SELECT ${outcome === "yes" ? "yes" : "no"}
-          FROM positions p WHERE p.user_id = users.id AND p.market_id = ?1)
-        WHERE id IN (SELECT user_id FROM positions WHERE market_id = ?1)`).bind(id);
-    // Each winning share pays 1 credit; losing shares pay nothing.
+    const choices = options(m);
+    if (!isVoid && !choices.some(o => o.id === outcome)) throw new ApiError(400, "Unknown outcome.");
+    const payout = db.prepare(`WITH amounts AS (
+      SELECT user_id, SUM(shares * CASE WHEN ?2 THEN 1.0 / ?3 WHEN outcome_id = ?4 THEN 1 ELSE 0 END) AS credits
+      FROM (${POSITION_SELECT}) WHERE market_id = ?1 GROUP BY user_id
+      ) UPDATE users SET balance = balance + (SELECT credits FROM amounts WHERE user_id = users.id)
+        WHERE id IN (SELECT user_id FROM amounts)`).bind(id, Number(isVoid), choices.length, outcome);
     await db.batch([
       guard(db, id, m.version, user.id),
       payout,
-      db.prepare("UPDATE markets SET status = 'resolved', outcome = ?, resolved_at = ?, version = version + 1 WHERE id = ?")
-        .bind(outcome, now(), id),
+      db.prepare("UPDATE markets SET status = ?, outcome = ?, void_reason = ?, resolved_at = ?, version = version + 1 WHERE id = ?")
+        .bind(isVoid ? "void" : "resolved", isVoid ? null : outcome, reason, now(), id),
     ]);
     ctx.later(notifyResolved(ctx.env, ctx.db, id));
     return {ok: true};
@@ -476,6 +478,8 @@ async function resolve(ctx: Ctx, id: number, data: Body) {
 const POSITION_SELECT = `SELECT p.user_id, p.market_id, 'yes' AS outcome_id, p.yes AS shares FROM positions p WHERE p.yes > 0
   UNION ALL SELECT p.user_id, p.market_id, 'no', p.no FROM positions p WHERE p.no > 0
   UNION ALL SELECT user_id, market_id, outcome_id, shares FROM outcome_positions WHERE shares > 0`;
+const PAYOUT = `p.shares * CASE WHEN m.status = 'void' THEN 1.0 / COALESCE(json_array_length(m.outcomes_json), 2)
+  WHEN p.outcome_id = m.outcome THEN 1 ELSE 0 END`;
 type Held = MarketPosition & Pick<MarketRow, "id" | "question" | "status" | "outcome" | "b" | "q_yes" | "q_no" | "outcomes_json">
   & {user_id: number};
 
@@ -485,7 +489,7 @@ function valuePosition(row: Held) {
   const price = prices(row.b, choices)[index]!;
   return {market_id: row.id, question: row.question, status: row.status, outcome: row.outcome,
     outcome_id: row.outcome_id, outcome_name: choices[index]!.name, shares: row.shares, price,
-    value: row.shares * (row.status === "open" ? price : Number(row.outcome === row.outcome_id)),
+    value: row.shares * (row.status === "open" ? price : row.status === "void" ? 1 / choices.length : Number(row.outcome === row.outcome_id)),
     yes: row.outcome_id === "yes" ? row.shares : 0, no: row.outcome_id === "no" ? row.shares : 0,
     p_yes: row.outcomes_json ? null : priceYes(row.b, row.q_yes, row.q_no)};
 }
@@ -513,10 +517,10 @@ async function portfolio(ctx: Ctx) {
         END END AS outcome_name
       FROM trades t JOIN markets m ON m.id = t.market_id LEFT JOIN groups g ON g.id = m.group_id WHERE t.user_id = ?
       UNION ALL
-      SELECT m.resolved_at, 'Settlement', NULL, SUM(CASE WHEN p.outcome_id = m.outcome THEN p.shares ELSE 0 END),
+      SELECT m.resolved_at, CASE WHEN m.status = 'void' THEN 'Void settlement' ELSE 'Settlement' END, NULL, SUM(${PAYOUT}),
         CASE WHEN ${VISIBLE} THEN m.question END, NULL
       FROM (${POSITION_SELECT}) p JOIN markets m ON m.id = p.market_id LEFT JOIN groups g ON g.id = m.group_id
-      WHERE p.user_id = ? AND m.status = 'resolved' GROUP BY m.id
+      WHERE p.user_id = ? AND m.status <> 'open' GROUP BY m.id
       ) ORDER BY ts DESC LIMIT 50`).bind(uid, uid, uid, uid, uid),
     db.prepare("SELECT ts, value, pnl FROM portfolio_snapshots WHERE user_id = ? ORDER BY day").bind(uid),
   ]);
@@ -531,7 +535,7 @@ async function portfolio(ctx: Ctx) {
   const valued = positions!.results.map(row => {
     const position = valuePosition(row);
     const cost = basis.positions[positionKey(row.id, row.outcome_id)]?.cost ?? 0;
-    if (row.status === "resolved") realized += position.value - cost;
+    if (row.status !== "open") realized += position.value - cost;
     else {
       holdings += position.value;
       unrealized += position.value - cost;
@@ -569,8 +573,8 @@ async function ranking(db: D1Database, includeAnonymous = false): Promise<Ranked
         SELECT t.user_id, SUM(t.credits) AS credits FROM trades t JOIN markets m ON m.id = t.market_id
         JOIN groups g ON g.id = m.group_id WHERE g.is_private = 1 GROUP BY t.user_id
       ), private_payout AS (
-        SELECT p.user_id, SUM(p.shares) AS paid FROM (${POSITION_SELECT}) p JOIN markets m ON m.id = p.market_id
-        JOIN groups g ON g.id = m.group_id WHERE g.is_private = 1 AND m.status = 'resolved' AND m.outcome = p.outcome_id GROUP BY p.user_id
+        SELECT p.user_id, SUM(${PAYOUT}) AS paid FROM (${POSITION_SELECT}) p JOIN markets m ON m.id = p.market_id
+        JOIN groups g ON g.id = m.group_id WHERE g.is_private = 1 AND m.status <> 'open' GROUP BY p.user_id
       )
       SELECT u.id, u.name, u.balance + COALESCE(c.credits, 0) - COALESCE(w.paid, 0) AS balance
       FROM users u LEFT JOIN private_cost c ON c.user_id = u.id LEFT JOIN private_payout w ON w.user_id = u.id
@@ -657,17 +661,15 @@ async function notifyNewMarket(env: Env, db: D1Database, id: number): Promise<vo
 async function notifyResolved(env: Env, db: D1Database, id: number): Promise<void> {
   if (!mailReady(env)) return;
   const m = await db.prepare(MARKET_SELECT + " WHERE m.id = ?").bind(id).first<MarketRow>();
-  if (!m || m.status !== "resolved" || !m.outcome) return;
-  const outcome = m.outcome;
-  const {results} = await db.prepare(`SELECT u.email, u.unsub_token,
-      SUM(CASE WHEN p.outcome_id = ?1 THEN p.shares ELSE 0 END) AS paid
-    FROM (${POSITION_SELECT}) p JOIN users u ON u.id = p.user_id
-    WHERE p.market_id = ?2 AND u.notify = 1 AND u.unsub_token IS NOT NULL GROUP BY u.id`)
-    .bind(outcome, id).all<{email: string; unsub_token: string; paid: number}>();
-  const winner = outcomeName(m, outcome);
+  if (!m || m.status === "open") return;
+  const {results} = await db.prepare(`SELECT u.email, u.unsub_token, SUM(${PAYOUT}) AS paid
+    FROM (${POSITION_SELECT}) p JOIN users u ON u.id = p.user_id JOIN markets m ON m.id = p.market_id
+    WHERE p.market_id = ? AND u.notify = 1 AND u.unsub_token IS NOT NULL GROUP BY u.id`)
+    .bind(id).all<{email: string; unsub_token: string; paid: number}>();
+  const result = m.status === "void" ? "Voided" : "Resolved " + outcomeName(m, m.outcome);
   const out = await sendEmails(env, results.map(u => ({
-    to: u.email, token: u.unsub_token, subject: `Resolved ${winner}: ${m.question}`,
-    heading: `Resolved ${winner}: ${m.question}`,
+    to: u.email, token: u.unsub_token, subject: `${result}: ${m.question}`,
+    heading: `${result}: ${m.question}`,
     lines: [`Your payout was ${u.paid.toLocaleString("en-US", {maximumFractionDigits: 2})} credits.`],
     link: `${site(env)}/m/${id}`, linkText: "See the market",
   })));
@@ -1037,7 +1039,7 @@ async function handle(request: Request, env: Env, exec: ExecutionContext): Promi
 // has proved their email, so keep their Access token in a cookie and send them back to the page.
 async function login(request: Request, env: Env, url: URL): Promise<Response> {
   const next = url.searchParams.get("next") || "";
-  const back = "/#" + (/^\/[a-z0-9/]{0,40}$/.test(next) ? next : "/");
+  const back = "/#" + (/^\/[a-z0-9/]{0,64}$/.test(next) ? next : "/");
   const headers = new Headers({Location: back, "Cache-Control": "no-store"});
   if (!env.DEV_EMAIL) {
     const domain = (env.ALLOWED_DOMAIN || "cmu.edu").toLowerCase();
@@ -1079,8 +1081,8 @@ async function previewFor(env: Env, path: string): Promise<Preview | null> {
   if (m && m[1] === "m") {
     const mk = await publicMarket(env.DB, Number(m[2]));
     if (!mk) return null;
-    const odds = mk.status === "resolved" ? `Resolved ${outcomeName(mk, mk.outcome)}` : mk.outcomes_json ? `${options(mk).length} outcomes` : `${chance(priceYes(mk.b, mk.q_yes, mk.q_no))} chance of YES`;
-    const when = mk.status === "resolved" ? "" : ` · ${deadlineText(mk)}`;
+    const odds = mk.status === "void" ? "Voided" : mk.status === "resolved" ? `Resolved ${outcomeName(mk, mk.outcome)}` : mk.outcomes_json ? `${options(mk).length} outcomes` : `${chance(priceYes(mk.b, mk.q_yes, mk.q_no))} chance of YES`;
+    const when = mk.status !== "open" ? "" : ` · ${deadlineText(mk)}`;
     return {title: mk.question, description: `${odds}${when} · ${mk.traders} trader${mk.traders === 1 ? "" : "s"} · Cauldet, the CMU prediction market`,
             image: `/og/m/${mk.id}.png`};
   }
@@ -1115,7 +1117,14 @@ async function page(request: Request, env: Env, url: URL): Promise<Response> {
       .on('meta[property="og:description"]', set(description))
       .on('meta[name="description"]', set(description));
   }
-  return rw.transform(res);
+  const transformed = rw.transform(res);
+  const response = new Response(transformed.body, transformed);
+  if (url.pathname !== "/") response.headers.set("Cache-Control", "no-store");
+  if (url.pathname.startsWith("/i/")) {
+    response.headers.set("Referrer-Policy", "no-referrer");
+    response.headers.set("X-Robots-Tag", "noindex, nofollow");
+  }
+  return response;
 }
 
 // The preview picture as a small web page, in the site's own style. Cloudflare's hosted browser
@@ -1153,17 +1162,17 @@ function cardHtml(card: Card): string {
 
 // What a market's (or the site's) picture should currently show; null if it has no public picture.
 /** A picture to draw, and a signature of what it shows (to tell when a kept copy is out of date). */
-interface Wanted { card: Card; sig: string; }
+interface Wanted { card: Card; sig: string; group?: boolean; }
 
 async function cardFor(env: Env, id: number): Promise<Wanted | null> {
   if (id === 0) return {card: {}, sig: "home-2"};
   const mk = await publicMarket(env.DB, id);
   if (!mk) return null;
   const p = priceYes(mk.b, mk.q_yes, mk.q_no);
-  const card: Card = mk.outcomes_json ? {question: mk.question, when: mk.status === "resolved"
+  const card: Card = mk.status === "void" ? {question: mk.question, when: deadlineText(mk)} : mk.outcomes_json ? {question: mk.question, when: mk.status === "resolved"
     ? `Winner: ${outcomeName(mk, mk.outcome)}` : `${options(mk).length} outcomes · ${deadlineText(mk)}`}
     : {question: mk.question, p, outcome: mk.outcome === "yes" || mk.outcome === "no" ? mk.outcome : null, when: deadlineText(mk)};
-  return {card, sig: JSON.stringify([3, card.question, card.outcome || (card.p == null ? null : chance(p)), card.when])};
+  return {card, group: mk.group_id !== null, sig: JSON.stringify([3, card.question, card.outcome || (card.p == null ? null : chance(p)), card.when])};
 }
 
 // Photographs the card with the hosted browser and keeps the picture. Throws if the browser
@@ -1202,7 +1211,7 @@ async function previewImage(env: Env, path: string, exec: ExecutionContext): Pro
   const want = await cardFor(env, id);
   if (!want) return new Response("Not found", {status: 404});
   // Prices move, so apps may keep a market's picture for five minutes only.
-  const send = (png: ArrayBuffer | Uint8Array | Blob, age: number) => new Response(png, {headers: {"Content-Type": "image/png", "Cache-Control": `public, max-age=${age}`}});
+  const send = (png: ArrayBuffer | Uint8Array | Blob, age: number) => new Response(png, {headers: {"Content-Type": "image/png", "Cache-Control": want.group ? "no-store" : `public, max-age=${age}`}});
   const fresh = m ? 300 : 86400;
   const kept = await env.DB.prepare("SELECT sig, png FROM cards WHERE id = ?").bind(id).first<{sig: string; png: ArrayLike<number>}>();
   const quietly = (work: Promise<unknown>) => work.catch(e => console.error("card:", messageOf(e)));

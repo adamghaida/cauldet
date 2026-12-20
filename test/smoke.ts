@@ -226,6 +226,8 @@ async function run(): Promise<void> {
   check("revoked invite rejected", r.status === 404, r);
   await call("bob", `/groups/${gid}/invite`, {active: true});
   const replacement = (await call("bob", `/groups/${gid}`)).data.group.invite_code;
+  const nextInvite = await fetch(BASE + `/login?next=/i/${replacement}`, {redirect: "manual"});
+  check("new invite survives the login redirect", nextInvite.headers.get("Location") === `/#/i/${replacement}`);
   r = await call(null, `/invites/${replacement}`);
   check("private invite preview protects group content", r.status === 200 && r.data.group.name === null, r);
   check("replacement invite accepted", replacement !== code && (await call("ada", `/invites/${replacement}/join`, {})).status === 200);
@@ -274,6 +276,24 @@ async function run(): Promise<void> {
     && r.data.transactions.some((t: {event: string; credits: number}) => t.event === "Settlement" && near(t.credits, shares)), r);
   check("portfolio analytics are account-only", (await call(null, "/portfolio")).status === 401);
 
+  // --- voiding settles a market atomically at an equal amount per share
+  const voidId = (await call("ada", "/markets", {...create, outcomes: ["A", "B", "C"]})).data.id;
+  const voidPath = "/markets/" + voidId;
+  const heldVoid = await call("analyst", voidPath + "/trade", {action: "buy", side: "o3", amount: 60});
+  const beforeVoid = (await call("analyst", "/me")).data.user.balance;
+  check("invalid market requires administrator", (await call("analyst", voidPath + "/resolve",
+    {outcome: "void", reason: "Tournament cancelled"})).status === 403);
+  check("void requires a reason", (await call("ada", voidPath + "/resolve", {outcome: "void"})).status === 400);
+  r = await call("ada", voidPath + "/resolve", {outcome: "void", reason: "Tournament cancelled"});
+  check("admin voids once with equal payout", r.status === 200
+    && near((await call("analyst", "/me")).data.user.balance, beforeVoid + heldVoid.data.shares / 3)
+    && (await call("ada", voidPath + "/resolve", {outcome: "o3"})).status === 400, r);
+  r = await call(null, voidPath);
+  check("void market publishes reason without a winner", r.data.market.status === "void"
+    && r.data.market.outcome === null && r.data.market.void_reason === "Tournament cancelled", r);
+  r = await call("analyst", "/portfolio");
+  check("void payout appears in portfolio history", r.data.transactions.some((t: {event: string; credits: number}) =>
+    t.event === "Void settlement" && near(t.credits, heldVoid.data.shares / 3)), r);
   // --- pages
   let page = await fetch(BASE + "/m/1").then(x => x.text());
   check("market page carries its own preview title", page.includes('property="og:title" content="Rain tomorrow?"'), page.slice(0, 600));

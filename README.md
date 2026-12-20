@@ -128,8 +128,11 @@ single LMSR. Buying or selling an outcome changes every marginal price.
 A price floor of 1% applies to each outcome, and amounts past that limit
 stay with the trader. The winning outcome pays one credit per share.
 Published choices and their IDs are immutable. Binary markets keep their
-original storage and price bounds. A resting order book and market void
-payouts are outside the current LMSR rules.
+original storage and price bounds. A resting order book
+is outside the current LMSR rules. An administrator can void an invalid
+market with a reason. Each remaining share pays one credit divided by the
+number of outcomes, regardless of outcome, in the same guarded settlement
+batch. This is an equal payout, not a reversal of earlier trades.
 
 Market actions include a CSV download of the public order book. Cauldet uses
 an automated market maker, so there are no resting orders and the CSV contains
@@ -170,3 +173,23 @@ trades. A portfolio visit records the latest observed snapshot for that UTC day.
 Charts show recorded dates only and keep gaps where nobody visited. Historical
 holdings allocation and pre-rollout marks are unavailable. The history table
 shows the 50 most recent trades and settlements.
+
+## Upgrade an existing deployment
+
+Back up the D1 database and confirm the database binding points to your
+installation. On a database already using migrations 001–003, apply each
+migration from 004 through 008 once in numeric order before deploying the
+Worker. Repeat the checks against a staging copy before targeting production.
+
+```sh
+for migration in migrations/00{4,5,6,7,8}-*.sql; do
+  npx wrangler d1 execute polycmu --remote --file="$migration" || exit 1
+done
+npm run deploy
+```
+
+For a new database, run `npm run db:remote` instead of applying historical
+migrations. For existing local data, use `--local` in the migration commands.
+The initial portfolio read replays only that account's executions. Check
+passphrase hashing against your Workers CPU budget on staging. Public group
+previews served before an access change may still be cached by third parties.

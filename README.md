@@ -130,3 +130,9 @@ stay with the trader. The winning outcome pays one credit per share.
 Published choices and their IDs are immutable. Binary markets keep their
 original storage and price bounds. A resting order book and market void
 payouts are outside the current LMSR rules.
+
+Market actions include a CSV download of the public order book. Cauldet uses
+an automated market maker, so there are no resting orders and the CSV contains
+the column headers only. The response supplies the snapshot time in
+`X-Snapshot-Timestamp`. User-supplied text and participant data never enter the
+CSV. The same visibility checks apply to downloads and market details.

@@ -141,3 +141,11 @@ footer { border-top: 1px solid var(--line); padding-block: var(--space-4) var(--
 .choice { display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, 44px); gap: var(--space-1); margin-bottom: var(--space-2); }
 #feedback:empty { display: none; }
 #feedback { max-width: 1184px; margin: 12px auto 0; padding: 8px 16px; background: var(--positive-soft); color: var(--positive); }
+.actions { position: relative; margin-left: auto; }
+.actions summary { cursor: pointer; list-style: none; font-size: var(--icon); }
+.actions summary::-webkit-details-marker { display: none; }
+.action-list { position: absolute; right: 0; top: calc(100% + 6px); width: max-content; max-width: calc(100vw - 32px);
+  z-index: var(--menu-layer); display: grid; gap: var(--space-1); padding: var(--space-2); border: 1px solid var(--line);
+  border-radius: var(--panel); background: var(--surface); box-shadow: var(--shadow); transform-origin: top right; }
+.actions[open] .action-list { animation: menu-in var(--menu) var(--ease-out); }
+@keyframes menu-in { from { opacity: 0; transform: translateY(-3px) scale(.96); } }

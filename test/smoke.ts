@@ -172,6 +172,17 @@ async function run(): Promise<void> {
   check("large multi outcome buy protects the least probable outcomes", r.status === 200
     && near(r.data.prices[3], .97) && near(Math.min(...r.data.prices), .01) && r.data.unspent > 0, r);
 
+  // --- CSV exports are snapshots of the empty public LMSR book, even after trades
+  for (const path of ["/markets/1", multi]) {
+    const csv = await fetch(BASE + `/api${path}/orderbook.csv`, {headers: {"X-Dev-Email": "anon"}});
+    check("empty book export has fixed headers and no trade or market text", csv.ok
+      && (await csv.text()) === "market_id,market_name,outcome,order_side,price,available_quantity,snapshot_timestamp\r\n"
+      && /^attachment; filename="market-\d+-orderbook-\d{4}-\d\d-\d\d.csv"$/.test(csv.headers.get("Content-Disposition") || ""), csv.status);
+  }
+  const privateCsv = await fetch(BASE + `/api/markets/${pm}/orderbook.csv`, {headers: {"X-Dev-Email": "anon"}});
+  check("private book export denied", privateCsv.status === 404, privateCsv.status);
+  const memberCsv = await fetch(BASE + `/api/markets/${pm}/orderbook.csv`, {headers: {"X-Dev-Email": "cy@andrew.cmu.edu"}});
+  check("member can export the private book", memberCsv.status === 200, memberCsv.status);
   // --- pages
   let page = await fetch(BASE + "/m/1").then(x => x.text());
   check("market page carries its own preview title", page.includes('property="og:title" content="Rain tomorrow?"'), page.slice(0, 600));

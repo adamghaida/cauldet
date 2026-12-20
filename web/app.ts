@@ -349,14 +349,38 @@ async function marketView(id: string): Promise<HTMLElement> {
       else { await navigator.clipboard.writeText(shareUrl); share.textContent = "Link copied"; setTimeout(() => share.textContent = "Share", 2000); }
     } catch (e) { if (!(e instanceof Error && e.name === "AbortError")) prompt("Copy this link:", shareUrl); }
   }}, "Share");
+  const menuButton = h("summary", {class: "btn", "aria-label": "Market actions"}, "⋯");
+  const exportStatus = h("span", {class: "meta", role: "status"});
+  const download = h("button", {onclick: async () => {
+    download.disabled = true;
+    try {
+      const response = await fetch(`/api/markets/${id}/orderbook.csv`);
+      const name = response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1];
+      if (!response.ok || !name) throw new Error("Couldn't export this order book.");
+      const url = URL.createObjectURL(await response.blob());
+      h("a", {href: url, download: name}).click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      menu.open = false;
+      menuButton.focus();
+      exportStatus.textContent = "Order book exported · no resting orders";
+    } catch (e) { exportStatus.textContent = messageOf(e); }
+    finally { download.disabled = false; }
+  }}, "Export order book as CSV");
+  const menu = h("details", {class: "actions", onkeydown: e => {
+    if ((e as KeyboardEvent).key === "Escape" && menu.open) {
+      menu.open = false;
+      menuButton.focus();
+    }
+  }}, menuButton, h("div", {class: "action-list"}, share, download));
   return h("div", null,
-    h("h1", {class: "q"}, m.question),
+    h("div", {class: "head"}, h("h1", {class: "q"}, m.question), menu),
     h("p", {class: "sub"}, m.group && [h("a", {href: "#/g/" + m.group.id, style: "text-decoration:underline;text-underline-offset:3px"}, m.group.name), " · "],
       "By " + m.creator + " · " + cr(m.volume) + " cr volume · " +
-      (m.status === "open" ? (isClosed(m) ? "closed " : "closes ") + when(m.closes_at) : "resolved"), " · ", share),
+      (m.status === "open" ? (isClosed(m) ? "closed " : "closes ") + when(m.closes_at) : "resolved"), " ", exportStatus),
     h("div", {class: "two detail"},
       h("div", {class: "stack"},
         h("div", {class: "card market-chart"}, graph),
+        h("div", {class: "card"}, h("h2", null, "Order book"), h("p", {class: "meta"}, "Trades fill immediately against the automated market maker. There are no resting orders.")),
         m.description && h("div", {class: "card"}, h("h2", null, "Resolution criteria"), h("div", {class: "desc"}, m.description)),
         h("div", {class: "card"}, h("h2", null, "Recent trades"),
           trades.length ? h("table", null, trades.map(t => h("tr", null,

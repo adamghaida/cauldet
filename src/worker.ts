@@ -311,6 +311,20 @@ async function marketDetail(ctx: Ctx, id: number) {
   };
 }
 
+async function exportOrderBook(ctx: Ctx, id: number): Promise<Response> {
+  await getMarket(ctx.db, id, uidOf(ctx));
+  const snapshot = new Date().toISOString();
+  // LMSR executes against the market maker immediately. Its public resting book has zero rows.
+  const csv = "market_id,market_name,outcome,order_side,price,available_quantity,snapshot_timestamp\r\n";
+  return new Response(csv, {headers: {
+    "Content-Type": "text/csv; charset=utf-8",
+    "Content-Disposition": `attachment; filename="market-${id}-orderbook-${snapshot.slice(0, 10)}.csv"`,
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "X-Snapshot-Timestamp": snapshot,
+  }});
+}
+
 async function createMarket(ctx: Ctx, data: Body) {
   const user = account(ctx);
   const question = textField(data, "question", 1, 300, "Question");
@@ -754,6 +768,7 @@ const ROUTES: Route[] = [ // method, path pattern, handler, who
   ["GET", /^\/api\/markets$/, listMarkets, PUBLIC],
   ["POST", /^\/api\/markets$/, createMarket, ACCOUNT],
   ["GET", /^\/api\/markets\/(\d+)$/, marketDetail, PUBLIC],
+  ["GET", /^\/api\/markets\/(\d+)\/orderbook\.csv$/, exportOrderBook, PUBLIC],
   ["POST", /^\/api\/markets\/(\d+)\/trade$/, trade, ACCOUNT],
   ["POST", /^\/api\/markets\/(\d+)\/resolve$/, resolve, ACCOUNT],
   ["GET", /^\/api\/portfolio$/, portfolio, ACCOUNT],
@@ -814,7 +829,8 @@ async function handle(request: Request, env: Env, exec: ExecutionContext): Promi
 
     const args = match.slice(1).map(a => /^\d+$/.test(a) ? Number(a) : a); // ids are numbers, invite codes are letters
     if (!args.every(a => typeof a === "string" || Number.isSafeInteger(a))) throw new ApiError(404, "Not found.");
-    return json(200, await route[2](ctx, ...args, data));
+    const result = await route[2](ctx, ...args, data);
+    return result instanceof Response ? result : json(200, result);
   } catch (e) {
     if (e instanceof ApiError) return json(e.code, {error: e.message});
     console.error(errorText(e));

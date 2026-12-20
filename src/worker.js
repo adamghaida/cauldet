@@ -3,6 +3,8 @@
 // guards: it makes each visitor prove they own a CMU email. There are no passwords here.
 // The first person to join becomes the admin, who resolves markets.
 
+import {cardPng} from "./card.js";
+
 const START_BALANCE = 1000;   // credits every new account gets
 const LIQUIDITY = 100;        // LMSR "b": higher = prices move less per credit
 const PRICE_FLOOR = 0.01;     // no trade can push the chance of YES below 1% or above 99%
@@ -429,7 +431,7 @@ async function notifyNewMarket(env, db, id) {
   if (m.description) lines.push(oneLine(m.description).slice(0, 300));
   const out = await sendEmails(env, results.map(u => ({
     to: u.email, token: u.unsub_token, subject: `New market: ${m.question}`,
-    heading: m.question, lines, link: `${site(env)}/#/m/${id}`, linkText: "See the market"})));
+    heading: m.question, lines, link: `${site(env)}/m/${id}`, linkText: "See the market"})));
   if (out.error) console.error("new-market email:", out.error);
 }
 
@@ -448,7 +450,7 @@ async function notifyResolved(env, db, id) {
     return {to: u.email, token: u.unsub_token, subject: `Resolved ${OUT}: ${m.question}`,
       heading: `Resolved ${OUT}: ${m.question}`,
       lines: [`You held ${held} shares. ` + (paid > 0 ? `You were paid ${paid.toLocaleString("en-US")} credits.` : "They paid nothing this time.")],
-      link: `${site(env)}/#/m/${id}`, linkText: "See the market"};
+      link: `${site(env)}/m/${id}`, linkText: "See the market"};
   }));
   if (out.error) console.error("resolution email:", out.error);
 }
@@ -710,6 +712,70 @@ function logout(env) {
   return new Response(null, {status: 302, headers});
 }
 
+// ---- link previews ------------------------------------------------------------------
+// Chat apps don't run the page; they read its <meta> tags. So /m/3, /g/2 and /i/<code> serve the
+// normal page with tags describing that market, group or invite, and /og/... serves the picture.
+// Only what a signed-out visitor could see anyway is described: nothing from private groups.
+
+const chance = p => (p < 0.01 ? "<1" : p > 0.99 ? ">99" : Math.round(p * 100)) + "%";
+
+async function publicMarket(db, id) {
+  return Number.isSafeInteger(id) ? db.prepare(MARKET_SELECT + " WHERE m.id = ? AND " + VISIBLE).bind(id, -1).first() : null;
+}
+
+async function previewFor(env, path) {
+  const m = path.match(/^\/(m|g)\/(\d{1,15})$/), inv = path.match(/^\/i\/([a-z]{16})$/);
+  if (m && m[1] === "m") {
+    const mk = await publicMarket(env.DB, Number(m[2]));
+    if (!mk) return null;
+    const odds = mk.status === "resolved" ? `Resolved ${mk.outcome.toUpperCase()}` : `${chance(priceYes(mk.b, mk.q_yes, mk.q_no))} chance of YES`;
+    return {title: mk.question, description: `${odds} · ${mk.traders} trader${mk.traders === 1 ? "" : "s"} · Cauldet, the CMU prediction market`,
+            image: `/og/m/${mk.id}.png`};
+  }
+  if (m) {
+    const g = await env.DB.prepare("SELECT name, description FROM groups WHERE id = ? AND is_private = 0").bind(Number(m[2])).first();
+    return g && {title: `${g.name} on Cauldet`, description: oneLine(g.description) || "A group on Cauldet, the CMU prediction market."};
+  }
+  if (inv) {
+    const g = await env.DB.prepare("SELECT name FROM groups WHERE invite_code = ?").bind(inv[1]).first();
+    return g && {title: `Join ${g.name} on Cauldet`, description: "You're invited to a group on Cauldet, the CMU prediction market."};
+  }
+  return null;
+}
+
+// The single page, with its preview tags filled in for this address.
+async function page(request, env, url) {
+  const res = await env.ASSETS.fetch(new Request(new URL("/", url), {headers: request.headers}));
+  let pv = null;
+  try { pv = await previewFor(env, url.pathname); } catch (e) { console.error(e && e.stack || e); }
+  const image = url.origin + (pv && pv.image || "/og/home.png");
+  let rw = new HTMLRewriter().on("head", {element(el) {
+    el.append(`<meta property="og:image" content="${esc(image)}"><meta property="og:image:width" content="1200">` +
+      `<meta property="og:image:height" content="630"><meta property="og:url" content="${esc(url.origin + url.pathname)}">` +
+      `<meta name="twitter:card" content="summary_large_image">`, {html: true});
+  }});
+  if (pv) {
+    const set = value => ({element(el) { el.setAttribute("content", value); }});
+    rw = rw.on("title", {element(el) { el.setInnerContent(`${pv.title} · Cauldet`); }})
+      .on('meta[property="og:title"]', set(pv.title))
+      .on('meta[property="og:description"]', set(pv.description))
+      .on('meta[name="description"]', set(pv.description));
+  }
+  return rw.transform(res);
+}
+
+async function previewImage(env, path) {
+  const m = path.match(/^\/og\/m\/(\d{1,15})\.png$/);
+  let card = {};
+  if (m) {
+    const mk = await publicMarket(env.DB, Number(m[1]));
+    if (!mk) return new Response("Not found", {status: 404});
+    card = {question: mk.question, p: priceYes(mk.b, mk.q_yes, mk.q_no), outcome: mk.status === "resolved" ? mk.outcome : null};
+  } else if (path !== "/og/home.png") return new Response("Not found", {status: 404});
+  // Prices move, so apps may keep a market's picture for five minutes only.
+  return new Response(await cardPng(card), {headers: {"Content-Type": "image/png", "Cache-Control": `public, max-age=${m ? 300 : 86400}`}});
+}
+
 export default {
   async fetch(request, env, exec) {
     const url = new URL(request.url);
@@ -728,6 +794,8 @@ export default {
       catch (e) { return new Response("Sign-in is temporarily unavailable. Try again shortly.", {status: 503}); }
     }
     if (url.pathname === "/logout") return logout(env);
+    if (url.pathname.startsWith("/og/")) return previewImage(env, url.pathname);
+    if (url.pathname === "/" || /^\/(m|g|i)\/[a-z0-9]+$/.test(url.pathname)) return page(request, env, url);
     return env.ASSETS.fetch(request);
   },
 };

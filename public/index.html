@@ -330,11 +330,19 @@ async function marketView(id) {
         catch (e) { alert(e.message); }
       }}, "Resolve " + o.toUpperCase()))));
 
+  const shareUrl = location.origin + "/m/" + m.id;
+  const share = h("button", {class: "link", onclick: async () => {
+    const line = m.status === "resolved" ? "Resolved " + m.outcome.toUpperCase() : pct(m.p_yes) + " chance of YES";
+    try {
+      if (navigator.share) await navigator.share({title: m.question, text: m.question + " (" + line + ")", url: shareUrl});
+      else { await navigator.clipboard.writeText(shareUrl); share.textContent = "Link copied"; setTimeout(() => share.textContent = "Share", 2000); }
+    } catch (e) { if (e.name !== "AbortError") prompt("Copy this link:", shareUrl); }
+  }}, "Share");
   return h("div", null,
     h("h1", {class: "q"}, m.question),
     h("p", {class: "sub"}, m.group && [h("a", {href: "#/g/" + m.group.id, style: "text-decoration:underline;text-underline-offset:3px"}, m.group.name), " · "],
       "By " + m.creator + " · " + cr(m.volume) + " cr volume · " +
-      (m.status === "open" ? (isClosed(m) ? "closed " : "closes ") + when(m.closes_at) : "resolved")),
+      (m.status === "open" ? (isClosed(m) ? "closed " : "closes ") + when(m.closes_at) : "resolved"), " · ", share),
     h("div", {class: "two"},
       h("div", {class: "stack"},
         h("div", {class: "card"},
@@ -534,7 +542,7 @@ function newGroupView() {
 async function groupView(id) {
   const {group: g, markets, leaderboard, start_balance} = await api("/groups/" + id);
   const act = async path => { try { await api(path, {}); render(); } catch (e) { alert(e.message); } };
-  const link = g.invite_code && location.origin + "/#/i/" + g.invite_code;
+  const link = g.invite_code && location.origin + "/i/" + g.invite_code;
   const copy = h("button", {onclick: async () => {
     try { await navigator.clipboard.writeText(link); copy.textContent = "Copied"; } catch (e) { copy.textContent = "Copy it from the box"; }
   }}, "Copy link");
@@ -604,6 +612,8 @@ async function render() {
   if (seq === renderSeq) { app.replaceChildren(view); renderBar(); }
 }
 
+// Shared links look like /m/3; the page itself routes on the part after "#".
+if (/^\/(m|g|i)\//.test(location.pathname)) history.replaceState(null, "", "/#" + location.pathname);
 window.addEventListener("hashchange", render);
 (async () => {
   try { const r = await api("/me"); user = r.user; myEmail = r.email; } catch (e) {}

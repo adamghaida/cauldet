@@ -33,6 +33,8 @@ Carnegie Mellon University.
   or a group's members); a resolution emails everyone who held shares, with
   what they were paid. Every email has an unsubscribe link, and Settings has
   an on/off switch.
+- **Sharing.** Each market has a Share button and its own address (`/m/3`).
+  Chat apps show the question and current chance, with a generated picture.
 - **People page.** The admin can see every account with its email. Nobody
   else sees anyone's email.
 - **Portfolio and leaderboard.** Everyone starts with 1,000 credits and is
@@ -44,6 +46,7 @@ Carnegie Mellon University.
 | --- | --- |
 | API and market maker (Cloudflare Worker) | `src/worker.js` |
 | Front end, one page of plain JavaScript | `public/index.html` |
+| Link-preview picture, drawn without an image library | `src/card.js` |
 | Database schema (Cloudflare D1, SQLite) | `schema.sql` |
 | Changes for a database made by an older version | `migrations/` |
 | Deploy config | `wrangler.toml` |

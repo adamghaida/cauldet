@@ -1,6 +1,6 @@
 // Cauldet: a tiny in-game-credit prediction market on Cloudflare Workers + D1.
-// Identity comes from Cloudflare Access, which sits in front of the site and makes each
-// visitor prove they own a CMU email. There are no passwords here.
+// Anyone with a link can look. To join and trade you sign in at /login, which Cloudflare Access
+// guards: it makes each visitor prove they own a CMU email. There are no passwords here.
 // The first person to join becomes the admin, who resolves markets.
 
 const START_BALANCE = 1000;   // credits every new account gets
@@ -80,23 +80,38 @@ function emailAllowed(email, domain) {
   return new RegExp(`^[a-z0-9._-]+@([a-z0-9-]+\\.)*${escaped}$`).test(email);
 }
 
-// The verified email of whoever is making this request.
+const SESSION_COOKIE = "cauldet_session";
+
+function cookie(request, name) {
+  for (const part of (request.headers.get("Cookie") || "").split(";")) {
+    const eq = part.indexOf("=");
+    if (eq > 0 && part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+  }
+  return "";
+}
+
+// The Access token for this request: Cloudflare attaches it as a header on /login (the one
+// guarded path), and /login hands it to the browser as a cookie for every other path.
+const accessToken = request => request.headers.get("Cf-Access-Jwt-Assertion") || cookie(request, SESSION_COOKIE);
+
+// The verified CMU email of whoever is making this request, or null for a visitor who isn't signed in.
 async function identify(request, env, domain) {
   let email;
   if (env.DEV_EMAIL) {
     // Local development only: DEV_EMAIL lives in .dev.vars, which `wrangler deploy` never uploads.
     // Never set it on the deployed Worker; it switches the CMU sign-in check off.
+    // Send "X-Dev-Email: anon" to act as a signed-out visitor.
     email = request.headers.get("X-Dev-Email") || env.DEV_EMAIL;
+    if (email === "anon") return null;
   } else {
-    if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD) throw new ApiError(503, "The CMU sign-in gate isn't configured yet.");
-    const token = request.headers.get("Cf-Access-Jwt-Assertion");
+    if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD) return null;
+    const token = accessToken(request);
     const claims = token && await verifyAccessJwt(token, env.ACCESS_TEAM_DOMAIN, env.ACCESS_AUD);
-    if (!claims || typeof claims.email !== "string") throw new ApiError(401, "Sign in with your CMU email.");
+    if (!claims || typeof claims.email !== "string") return null;
     email = claims.email;
   }
   email = email.trim().toLowerCase();
-  if (!emailAllowed(email, domain)) throw new ApiError(403, `Only @${domain} emails can use this.`);
-  return email;
+  return emailAllowed(email, domain) ? email : null;
 }
 
 const userJson = u => ({id: u.id, name: u.name, email: u.email, balance: u.balance, is_admin: !!u.is_admin});
@@ -314,17 +329,19 @@ async function leaderboard(ctx) {
   return {leaderboard: board, start_balance: START_BALANCE};
 }
 
-// Every route needs a verified CMU email; "needs account" also needs a display name chosen.
-const ROUTES = [ // method, path pattern, handler, needs account
-  ["GET", /^\/api\/me$/, me, false],
-  ["POST", /^\/api\/join$/, join, false],
-  ["GET", /^\/api\/markets$/, listMarkets, false],
-  ["POST", /^\/api\/markets$/, createMarket, true],
-  ["GET", /^\/api\/markets\/(\d+)$/, marketDetail, false],
-  ["POST", /^\/api\/markets\/(\d+)\/trade$/, trade, true],
-  ["POST", /^\/api\/markets\/(\d+)\/resolve$/, resolve, true],
-  ["GET", /^\/api\/portfolio$/, portfolio, true],
-  ["GET", /^\/api\/leaderboard$/, leaderboard, false],
+// Who may call a route: anyone (reading is public), someone signed in with a CMU email,
+// or someone who has also picked a display name.
+const PUBLIC = 0, SIGNED_IN = 1, ACCOUNT = 2;
+const ROUTES = [ // method, path pattern, handler, who
+  ["GET", /^\/api\/me$/, me, PUBLIC],
+  ["POST", /^\/api\/join$/, join, SIGNED_IN],
+  ["GET", /^\/api\/markets$/, listMarkets, PUBLIC],
+  ["POST", /^\/api\/markets$/, createMarket, ACCOUNT],
+  ["GET", /^\/api\/markets\/(\d+)$/, marketDetail, PUBLIC],
+  ["POST", /^\/api\/markets\/(\d+)\/trade$/, trade, ACCOUNT],
+  ["POST", /^\/api\/markets\/(\d+)\/resolve$/, resolve, ACCOUNT],
+  ["GET", /^\/api\/portfolio$/, portfolio, ACCOUNT],
+  ["GET", /^\/api\/leaderboard$/, leaderboard, PUBLIC],
 ];
 
 async function handle(request, env) {
@@ -357,9 +374,14 @@ async function handle(request, env) {
       if (!data || typeof data !== "object" || Array.isArray(data)) throw new ApiError(400, "Bad JSON.");
     }
 
-    ctx.email = await identify(request, env, ctx.domain);
-    ctx.user = await ctx.db.prepare("SELECT * FROM users WHERE email = ?").bind(ctx.email).first();
-    if (route[3] && !ctx.user) throw new ApiError(403, "Pick a display name first.");
+    try {
+      ctx.email = await identify(request, env, ctx.domain);
+    } catch (e) { // sign-in check unavailable: reading still works, signed out
+      if (route[3] !== PUBLIC) throw e;
+    }
+    if (route[3] !== PUBLIC && !ctx.email) throw new ApiError(401, `Sign in with your @${ctx.domain} email first.`);
+    if (ctx.email) ctx.user = await ctx.db.prepare("SELECT * FROM users WHERE email = ?").bind(ctx.email).first();
+    if (route[3] === ACCOUNT && !ctx.user) throw new ApiError(403, "Pick a display name first.");
 
     const args = match.slice(1).map(Number);
     if (!args.every(Number.isSafeInteger)) throw new ApiError(404, "Not found.");
@@ -369,6 +391,32 @@ async function handle(request, env) {
     console.error(e && e.stack || e);
     return json(500, {error: "Server error."});
   }
+}
+
+// /login is the one path Cloudflare Access guards. By the time a request reaches here the visitor
+// has proved their email, so keep their Access token in a cookie and send them back to the page.
+async function login(request, env, url) {
+  const next = url.searchParams.get("next") || "";
+  const back = "/#" + (/^\/[a-z0-9/]{0,40}$/.test(next) ? next : "/");
+  const headers = new Headers({Location: back, "Cache-Control": "no-store"});
+  if (!env.DEV_EMAIL) {
+    const domain = (env.ALLOWED_DOMAIN || "cmu.edu").toLowerCase();
+    const token = request.headers.get("Cf-Access-Jwt-Assertion");
+    const claims = token && env.ACCESS_TEAM_DOMAIN && env.ACCESS_AUD
+      && await verifyAccessJwt(token, env.ACCESS_TEAM_DOMAIN, env.ACCESS_AUD);
+    if (!claims || typeof claims.email !== "string" || !emailAllowed(claims.email.trim().toLowerCase(), domain)) {
+      return new Response(`Sign-in didn't work. Use your @${domain} email.`, {status: 403});
+    }
+    const life = Math.max(0, Math.floor(claims.exp - now()));
+    headers.append("Set-Cookie", `${SESSION_COOKIE}=${token}; Path=/; Max-Age=${life}; HttpOnly; Secure; SameSite=Lax`);
+  }
+  return new Response(null, {status: 302, headers});
+}
+
+function logout(env) {
+  const headers = new Headers({Location: env.DEV_EMAIL ? "/" : "/cdn-cgi/access/logout", "Cache-Control": "no-store"});
+  headers.append("Set-Cookie", `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`);
+  return new Response(null, {status: 302, headers});
 }
 
 export default {
@@ -383,6 +431,11 @@ export default {
       return Response.redirect(url.toString(), 301);
     }
     if (url.pathname.startsWith("/api/")) return handle(request, env);
+    if (url.pathname === "/login") {
+      try { return await login(request, env, url); }
+      catch (e) { return new Response("Sign-in is temporarily unavailable. Try again shortly.", {status: 503}); }
+    }
+    if (url.pathname === "/logout") return logout(env);
     return env.ASSETS.fetch(request);
   },
 };

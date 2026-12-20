@@ -12,9 +12,12 @@ Carnegie Mellon University.
 
 ## What it does
 
-- **Sign-in with a university email.** Cloudflare Access sits in front of the
-  site and emails each visitor a one-time code. The app has no passwords: the
-  verified email is the account, and a new person only picks a display name.
+- **Anyone can look.** Markets, prices and the leaderboard are public, so a
+  shared link opens for anyone.
+- **Sign-in with a university email to play.** Cloudflare Access guards the
+  `/login` page and makes each person prove they own a university email. The
+  app has no passwords: the verified email is the account, and a new person
+  only picks a display name.
 - **Markets.** Anyone signed in can create a yes/no question with resolution
   criteria and a closing date.
 - **Trading.** Prices start at 50% and move as people buy and sell. An
@@ -53,7 +56,7 @@ npm run dev
 
 `.dev.vars` sets `DEV_EMAIL`, which stands in for the Cloudflare Access sign-in
 on your machine. To act as someone else in a test, send an `X-Dev-Email`
-header. Never set `DEV_EMAIL` on a deployed Worker.
+header (`anon` for a signed-out visitor). Never set `DEV_EMAIL` on a deployed Worker.
 
 ## Deploy your own
 
@@ -63,14 +66,14 @@ header. Never set `DEV_EMAIL` on a deployed Worker.
    redirect for the old hostname at the bottom of `src/worker.js`.
 3. Run `npm run db:remote`, then `npm run deploy`.
 4. In Cloudflare Zero Trust, create a self-hosted Access application for that
-   hostname with a policy that allows the email endings you want, and turn on
+   hostname with the path `login` (only that page is gated) and a policy that allows the email endings you want, and turn on
    the One-time PIN login method.
 5. Copy the team domain and the application's AUD tag into
    `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` in `wrangler.toml`, set
    `ALLOWED_DOMAIN`, and deploy again.
 
-Until `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` are set, the API refuses every
-request. The values in this repository belong to the original deployment; they
+Until `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` are set, nobody can sign in, so
+the site is read-only. The values in this repository belong to the original deployment; they
 are identifiers, not secrets, but they will not work for yours.
 
 ## Licence

@@ -14,8 +14,8 @@ run_worker_first = true
 
 [vars]
 ALLOWED_DOMAIN = "cmu.edu"
-# From the Cloudflare Access application that guards cauldet.adam.cm. Neither is secret.
-# If either is empty the API refuses every request.
+# From the Cloudflare Access application that guards cauldet.adam.cm/login. Neither is secret.
+# If either is empty nobody can sign in, so the site is read-only.
 ACCESS_TEAM_DOMAIN = "holy-cell-fe14.cloudflareaccess.com"
 ACCESS_AUD = "712bf10fde2b180e2d235658bbae04a068150cb657e14a6f68fc124825f404d5"
 

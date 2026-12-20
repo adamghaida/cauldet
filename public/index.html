@@ -4,6 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cauldet</title>
+<meta name="description" content="Call what happens on campus. A prediction market played with in-game credits.">
+<meta property="og:title" content="Cauldet">
+<meta property="og:description" content="Call what happens on campus. A prediction market played with in-game credits.">
+<meta property="og:type" content="website">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='11' fill='%23c41230'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -154,6 +158,10 @@ function statusTag(m) {
   return null;
 }
 
+// Where "Sign in" goes: CMU sign-in for a visitor, the display-name step for someone signed in.
+const signInHref = () => myEmail ? "#/join" : "/login?next=" + encodeURIComponent(location.hash.slice(1) || "/");
+const signInText = () => myEmail ? "Join" : "Sign in";
+
 // ---- header ----
 function renderBar() {
   const route = location.hash.slice(1) || "/";
@@ -165,8 +173,8 @@ function renderBar() {
     user
       ? h("div", {class: "who"}, h("span", {class: "bal"}, cr(user.balance) + " cr"),
           h("span", null, user.name + (user.is_admin ? " (admin)" : "")),
-          h("a", {href: "/cdn-cgi/access/logout", style: "color:var(--muted)"}, "Log out"))
-      : h("div", {class: "who"}, h("a", {href: "#/join", class: "btn primary"}, "Join")));
+          h("a", {href: "/logout", style: "color:var(--muted)"}, "Log out"))
+      : h("div", {class: "who"}, h("a", {href: signInHref(), class: "btn primary"}, signInText())));
 }
 
 // ---- views ----
@@ -186,7 +194,7 @@ async function marketsView() {
         h("p", {class: "sub", style: "margin:0"}, "Call what happens on campus. Played with in-game credits; everyone starts with 1,000.")),
       user && h("a", {href: "#/new", class: "btn primary"}, "New market")),
     open.length ? h("div", {class: "grid"}, open.map(card))
-      : h("div", {class: "card empty"}, "No open markets yet. " + (user ? "Create the first one." : "Join and create the first one.")),
+      : h("div", {class: "card empty"}, "No open markets yet. " + (user ? "Create the first one." : "Sign in with a CMU email to create the first one.")),
     done.length ? [h("h2", {style: "margin:36px 0 12px"}, "Resolved"), h("div", {class: "grid"}, done.map(card))] : null);
 }
 
@@ -224,8 +232,9 @@ async function marketView(id) {
       return;
     }
     if (!user) {
-      panel.replaceChildren(h("h2", null, "Trade"), h("p", {class: "meta"}, "Pick a display name to start trading."),
-        h("a", {href: "#/join", class: "btn primary"}, "Join"));
+      panel.replaceChildren(h("h2", null, "Trade"),
+        h("p", {class: "meta"}, myEmail ? "Pick a display name to start trading." : "Anyone can watch. Trading needs a CMU email."),
+        h("a", {href: signInHref(), class: "btn primary"}, signInText()));
       return;
     }
     const held = position[state.side];
@@ -318,6 +327,7 @@ function field(labelText, input, hint) {
 
 function joinView() {
   if (user) { location.hash = "#/"; return h("div"); }
+  if (!myEmail) { location.replace("/login?next=/join"); return h("div"); }
   const name = h("input", {type: "text", autocomplete: "nickname", maxlength: "40"});
   const err = h("div", {class: "err"});
   return h("div", {class: "card narrow"}, h("form", {onsubmit: async e => {
@@ -333,7 +343,7 @@ function joinView() {
 }
 
 function newMarketView() {
-  if (!user) { location.hash = "#/join"; return h("div"); }
+  if (!user) { location.replace(signInHref()); return h("div"); }
   const q = h("input", {type: "text", placeholder: "Will the dining hall reopen before spring break?"});
   const d = h("textarea", {rows: "4", maxlength: "2000", placeholder: "Exactly what counts as YES, and what source settles it."});
   const def = new Date(Date.now() + 14 * 864e5 - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
@@ -354,7 +364,7 @@ function newMarketView() {
 }
 
 async function portfolioView() {
-  if (!user) { location.hash = "#/join"; return h("div"); }
+  if (!user) { location.replace(signInHref()); return h("div"); }
   const {positions} = await api("/portfolio");
   const open = positions.filter(p => p.status === "open");
   const holdings = open.reduce((s, p) => s + p.value, 0);

@@ -4,7 +4,7 @@ import {spawn, execFileSync} from "node:child_process";
 import {copyFileSync, existsSync, rmSync} from "node:fs";
 
 const PORT = 8791, STATE = ".wrangler/test-state", BASE = `http://127.0.0.1:${PORT}`;
-const wrangler = (...args) => execFileSync("npx", ["wrangler", ...args], {stdio: ["ignore", "pipe", "pipe"], env: {...process.env, WRANGLER_HIDE_BANNER: "true"}});
+const wrangler = (...args: string[]) => execFileSync("npx", ["wrangler", ...args], {stdio: ["ignore", "pipe", "pipe"], env: {...process.env, WRANGLER_HIDE_BANNER: "true"}});
 
 if (!existsSync(".dev.vars")) copyFileSync(".dev.vars.example", ".dev.vars");
 rmSync(STATE, {recursive: true, force: true});
@@ -14,10 +14,14 @@ const server = spawn("npx", ["wrangler", "dev", "--port", String(PORT), "--persi
   {stdio: ["ignore", "pipe", "pipe"], detached: true, env: {...process.env, WRANGLER_HIDE_BANNER: "true"}});
 let log = "";
 server.stdout.on("data", d => log += d); server.stderr.on("data", d => log += d);
-const stop = () => { try { process.kill(-server.pid); } catch (e) {} };
+const stop = () => { try { if (server.pid) process.kill(-server.pid); } catch (e) {} };
+
+// The API's answers are checked field by field below, so their shape is left loose here.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Answer = {status: number; data: any};
 
 // who: a name becomes name@andrew.cmu.edu; null is a signed-out visitor.
-async function call(who, path, body, headers = {}) {
+async function call(who: string | null, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Answer> {
   const res = await fetch(BASE + "/api" + path, {
     method: body === undefined ? "GET" : "POST",
     headers: {"X-Dev-Email": who ? `${who}@andrew.cmu.edu` : "anon", ...(body === undefined ? {} : {"Content-Type": "application/json"}), ...headers},
@@ -26,19 +30,19 @@ async function call(who, path, body, headers = {}) {
 }
 
 let failed = 0, passed = 0;
-function check(name, ok, detail) {
+function check(name: string, ok: boolean, detail?: unknown): void {
   if (ok) passed++; else { failed++; console.error(`FAIL  ${name}${detail === undefined ? "" : "  " + JSON.stringify(detail)}`); }
 }
-const near = (a, b, eps = 1e-6) => Math.abs(a - b) < eps;
+const near = (a: number, b: number, eps = 1e-6): boolean => Math.abs(a - b) < eps;
 
-async function run() {
+async function run(): Promise<void> {
   for (let i = 0; ; i++) { // wait for the server
     try { if ((await fetch(BASE + "/api/me")).ok) break; } catch (e) {}
     if (i > 120) throw new Error("wrangler dev did not start:\n" + log.slice(-2000));
     await new Promise(r => setTimeout(r, 500));
   }
   const closes = Date.now() / 1000 + 86400;
-  let r;
+  let r: Answer;
 
   // --- accounts
   r = await call(null, "/me"); check("visitor is nobody", r.status === 200 && r.data.user === null && r.data.email === null, r);
@@ -48,7 +52,8 @@ async function run() {
   r = await call("bob", "/join", {name: "Bob"}); check("second is not admin", r.status === 200 && !r.data.user.is_admin, r);
   await call("cy", "/join", {name: "Cy"});
   r = await call("ada+2", "/me"); check("plus-addresses are not signed in", r.data.email === null, r);
-  r = await fetch(BASE + "/api/me", {headers: {"X-Dev-Email": "x@gmail.com"}}).then(x => x.json()); check("other domains are not signed in", r.email === null, r);
+  const outsider = await fetch(BASE + "/api/me", {headers: {"X-Dev-Email": "x@gmail.com"}}).then(x => x.json()) as {email: string | null};
+  check("other domains are not signed in", outsider.email === null, outsider);
 
   // --- forged requests
   r = await call("ada", "/markets", {question: "x", description: "", closes_at: closes}, {"Content-Type": "text/plain; application/json"});
@@ -89,7 +94,7 @@ async function run() {
   const pm = r.data.id;
   r = await call("cy", "/markets", {question: "x", description: "", closes_at: closes, group_id: gid}); check("non-member can't add a market", r.status === 403, r);
   r = await call("cy", `/markets/${pm}`); check("private market hidden from non-members", r.status === 404, r);
-  r = await call(null, "/markets"); check("private market hidden from visitors", r.data.markets.every(m => m.id !== pm), r);
+  r = await call(null, "/markets"); check("private market hidden from visitors", r.data.markets.every((m: {id: number}) => m.id !== pm), r);
   r = await call("cy", `/groups/${gid}`); check("private group hidden from non-members", r.status === 404, r);
   r = await call("cy", `/groups/${gid}/join`, {}); check("can't join a private group without the link", r.status === 404, r);
   const code = (await call("bob", `/groups/${gid}`)).data.group.invite_code;
@@ -102,7 +107,7 @@ async function run() {
   r = await call("bob", "/markets/1/resolve", {outcome: "yes"}); check("non-admin can't resolve a campus market", r.status === 403, r);
   const before = (await call(null, "/leaderboard")).data.leaderboard;
   const bobYes = (await call("bob", "/markets/1")).data.position.yes;
-  const bobCash = before.find(u => u.name === "Bob").balance;
+  const bobCash = before.find((u: {name: string}) => u.name === "Bob").balance;
   r = await call("ada", "/markets/1/resolve", {outcome: "yes"}); check("admin resolves", r.status === 200, r);
   r = await call("ada", "/markets/1/resolve", {outcome: "no"}); check("can't resolve twice", r.status === 400, r);
   r = await call("bob", "/me"); check("winner is paid one credit a share", near(r.data.user.balance, bobCash + bobYes, 1e-6), r);
@@ -110,7 +115,7 @@ async function run() {
 
   // --- admin page and settings
   r = await call("bob", "/admin/users"); check("People page is admin-only", r.status === 403, r);
-  r = await call("ada", "/admin/users"); check("admin sees everyone's email", r.status === 200 && r.data.users.length === 3 && r.data.users.every(u => u.email.includes("@")), r);
+  r = await call("ada", "/admin/users"); check("admin sees everyone's email", r.status === 200 && r.data.users.length === 3 && r.data.users.every((u: {email: string}) => u.email.includes("@")), r);
   r = await call(null, "/leaderboard"); check("no emails on public pages", !JSON.stringify(r.data).includes("@"), r);
   r = await call("bob", "/settings", {notify: false}); check("emails can be switched off", r.status === 200 && r.data.user.notify === false, r);
 
@@ -122,7 +127,7 @@ async function run() {
   check("bad unsubscribe link is refused", (await fetch(BASE + "/unsubscribe?t=nope")).status === 404);
 }
 
-try { await run(); } catch (e) { failed++; console.error(e.stack || e); }
+try { await run(); } catch (e) { failed++; console.error(e instanceof Error ? e.stack : e); }
 stop();
 console.log(`${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

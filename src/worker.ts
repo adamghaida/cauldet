@@ -3,7 +3,7 @@
 // guards: it makes each visitor prove they own a CMU email. There are no passwords here.
 // The first person to join becomes the admin, who resolves markets.
 
-import {cardPng} from "./card.js";
+import {cardPng, type Card} from "./card.ts";
 
 const START_BALANCE = 1000;   // credits every new account gets
 const LIQUIDITY = 100;        // LMSR "b": higher = prices move less per credit
@@ -11,22 +11,76 @@ const PRICE_FLOOR = 0.01;     // no trade can push the chance of YES below 1% or
 const EDGE = Math.log((1 - PRICE_FLOOR) / PRICE_FLOOR); // how far ahead one side's shares are at that limit, in units of b
 
 class ApiError extends Error {
-  constructor(code, message) { super(message); this.code = code; }
+  code: number;
+  constructor(code: number, message: string) { super(message); this.code = code; }
+}
+
+// ---- shapes -----------------------------------------------------------------------
+
+type Side = "yes" | "no";
+
+/** A row of `users`. */
+interface UserRow {
+  id: number; email: string; name: string; balance: number; is_admin: number; created: number;
+  notify: number; unsub_token: string | null;
+}
+
+/** A row of `markets`, plus what MARKET_SELECT joins on. */
+interface MarketRow {
+  id: number; question: string; description: string; creator_id: number; b: number; q_yes: number; q_no: number;
+  status: "open" | "resolved"; outcome: Side | null; closes_at: number; created: number; resolved_at: number | null;
+  version: number; group_id: number | null;
+  creator: string; group_name: string | null; group_private: number | null; group_owner: number | null;
+  volume: number; traders: number;
+}
+
+/** What GROUP_SELECT returns. */
+interface GroupRow {
+  id: number; name: string; description: string; is_private: number; owner_id: number; invite_code: string;
+  owner: string; members: number; markets: number; is_member: number;
+}
+
+interface Position { yes: number; no: number; }
+interface Ranked { id: number; name: string; balance: number; net_worth: number; }
+
+/** The parsed JSON body of a POST. Every field is checked before use. */
+type Body = Record<string, unknown>;
+
+/** What every endpoint is handed: who is asking, and what it can reach. */
+interface Ctx {
+  env: Env;
+  db: D1Database;
+  domain: string;
+  /** The verified email, or null for a signed-out visitor. */
+  email: string | null;
+  /** Their account, once they've picked a display name. */
+  user: UserRow | null;
+  /** Runs something (an email send) after the response has gone out, without failing the request. */
+  later(work: Promise<unknown>): void;
+}
+
+const errorText = (e: unknown): string => e instanceof Error ? e.stack || e.message : String(e);
+const messageOf = (e: unknown): string => e instanceof Error ? e.message : String(e);
+
+// For endpoints that need an account: the router has already checked there is one.
+function account(ctx: Ctx): UserRow {
+  if (!ctx.user) throw new ApiError(403, "Pick a display name first.");
+  return ctx.user;
 }
 
 // ---- market maker (LMSR) ----------------------------------------------------
 
-function lmsrCost(b, q1, q2) {
+function lmsrCost(b: number, q1: number, q2: number): number {
   const a = q1 / b, c = q2 / b, m = Math.max(a, c);
   return b * (m + Math.log(Math.exp(a - m) + Math.exp(c - m)));
 }
 
-function priceYes(b, qYes, qNo) {
+function priceYes(b: number, qYes: number, qNo: number): number {
   const x = Math.max(-700, Math.min(700, (qNo - qYes) / b));
   return 1 / (1 + Math.exp(x));
 }
 
-function sharesForCredits(b, qSide, qOther, credits) {
+function sharesForCredits(b: number, qSide: number, qOther: number, credits: number): number {
   const m = (lmsrCost(b, qSide, qOther) + credits) / b;
   return b * (m + Math.log1p(-Math.exp(qOther / b - m))) - qSide;
 }
@@ -37,64 +91,71 @@ const now = () => Date.now() / 1000;
 
 // Dates in emails and link previews are written out on the server, so they need a fixed time zone.
 const TIME_ZONE = "Asia/Qatar";
-const dateText = ts => new Date(ts * 1000).toLocaleDateString("en-US", {month: "short", day: "numeric", year: "numeric", timeZone: TIME_ZONE});
+const dateText = (ts: number): string => new Date(ts * 1000).toLocaleDateString("en-US", {month: "short", day: "numeric", year: "numeric", timeZone: TIME_ZONE});
 
 // "Closes Jan 1, 2027", "Closed Jan 1, 2027" or "Resolved Dec 20, 2026".
-const deadlineText = m => m.status === "resolved" ? `Resolved ${dateText(m.resolved_at)}`
+const deadlineText = (m: MarketRow): string => m.status === "resolved" ? `Resolved ${dateText(m.resolved_at ?? m.closes_at)}`
   : `${m.closes_at <= now() ? "Closed" : "Closes"} ${dateText(m.closes_at)}`;
 
 // ---- identity: verify the token Cloudflare Access attaches to every request ----
 
-const b64url = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
-const b64urlJson = s => JSON.parse(new TextDecoder().decode(b64url(s)));
+type Jwk = JsonWebKey & {kid?: string};
+type FetchFn = (url: string) => Promise<Response>;
 
-let keyCache = {team: "", at: 0, keys: []};
+/** The parts of an Access token's payload that are checked. */
+interface Claims { aud?: string | string[]; iss?: string; exp?: number; nbf?: number; email?: unknown; }
+
+const b64url = (s: string): Uint8Array => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+const b64urlJson = (s: string): unknown => JSON.parse(new TextDecoder().decode(b64url(s)));
+
+let keyCache: {team: string; at: number; keys: Jwk[]} = {team: "", at: 0, keys: []};
 
 // Signing keys are cached for an hour. `refresh` asks for a newer copy (keys rotate), at most once a minute.
-async function accessKeys(team, fetchFn, refresh) {
+async function accessKeys(team: string, fetchFn: FetchFn, refresh = false): Promise<Jwk[]> {
   const age = Date.now() - keyCache.at;
   if (keyCache.team !== team || age > 3600e3 || (refresh && age > 60e3)) {
-    let res;
+    let res: Response | null;
     try { res = await fetchFn(`https://${team}/cdn-cgi/access/certs`); } catch (e) { res = null; }
     if (!res || !res.ok) throw new ApiError(503, "Sign-in is temporarily unavailable. Try again shortly.");
-    keyCache = {team, at: Date.now(), keys: (await res.json()).keys || []};
+    keyCache = {team, at: Date.now(), keys: (await res.json<{keys?: Jwk[]}>()).keys || []};
   }
   return keyCache.keys;
 }
 
 // Returns the token's claims if it is a valid, unexpired Access token for this app; otherwise null.
-export async function verifyAccessJwt(token, team, aud, fetchFn = fetch) {
-  const parts = String(token || "").split(".");
-  if (parts.length !== 3) return null;
-  let header, claims, signature;
+export async function verifyAccessJwt(token: string, team: string, aud: string,
+                                      fetchFn: FetchFn = url => fetch(url)): Promise<(Claims & {exp: number}) | null> {
+  const [head, payload, sig, extra] = String(token || "").split(".");
+  if (!head || !payload || !sig || extra !== undefined) return null;
+  let header: {alg?: string; kid?: string}, claims: Claims, signature: Uint8Array;
   try {
-    header = b64urlJson(parts[0]); claims = b64urlJson(parts[1]); signature = b64url(parts[2]);
+    header = b64urlJson(head) as typeof header; claims = b64urlJson(payload) as Claims; signature = b64url(sig);
   } catch (e) { return null; }
-  if (header.alg !== "RS256" || !header.kid) return null;
+  if (!header || !claims || header.alg !== "RS256" || !header.kid) return null;
   let jwk = (await accessKeys(team, fetchFn)).find(k => k.kid === header.kid);
   if (!jwk) jwk = (await accessKeys(team, fetchFn, true)).find(k => k.kid === header.kid); // keys rotate
   if (!jwk) return null;
   const key = await crypto.subtle.importKey("jwk", jwk, {name: "RSASSA-PKCS1-v1_5", hash: "SHA-256"}, false, ["verify"]);
-  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, new TextEncoder().encode(parts[0] + "." + parts[1]));
+  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, new TextEncoder().encode(head + "." + payload));
   if (!ok) return null;
-  const auds = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  const auds: unknown[] = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
   if (!auds.includes(aud)) return null;
   if (claims.iss !== `https://${team}`) return null;
   if (typeof claims.exp !== "number" || claims.exp <= now()) return null;
   if (typeof claims.nbf === "number" && claims.nbf > now() + 60) return null;
-  return claims;
+  return {...claims, exp: claims.exp};
 }
 
 // No "+" in the name part: plus-addressing would let one inbox open many accounts,
 // each with a fresh starting balance.
-function emailAllowed(email, domain) {
+function emailAllowed(email: string, domain: string): boolean {
   const escaped = domain.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`^[a-z0-9._-]+@([a-z0-9-]+\\.)*${escaped}$`).test(email);
 }
 
 const SESSION_COOKIE = "cauldet_session";
 
-function cookie(request, name) {
+function cookie(request: Request, name: string): string {
   for (const part of (request.headers.get("Cookie") || "").split(";")) {
     const eq = part.indexOf("=");
     if (eq > 0 && part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
@@ -104,11 +165,11 @@ function cookie(request, name) {
 
 // The Access token for this request: Cloudflare attaches it as a header on /login (the one
 // guarded path), and /login hands it to the browser as a cookie for every other path.
-const accessToken = request => request.headers.get("Cf-Access-Jwt-Assertion") || cookie(request, SESSION_COOKIE);
+const accessToken = (request: Request): string => request.headers.get("Cf-Access-Jwt-Assertion") || cookie(request, SESSION_COOKIE);
 
 // The verified CMU email of whoever is making this request, or null for a visitor who isn't signed in.
-async function identify(request, env, domain) {
-  let email;
+async function identify(request: Request, env: Env, domain: string): Promise<string | null> {
+  let email: string;
   if (env.DEV_EMAIL) {
     // Local development only: DEV_EMAIL lives in .dev.vars, which `wrangler deploy` never uploads.
     // Never set it on the deployed Worker; it switches the CMU sign-in check off.
@@ -126,10 +187,10 @@ async function identify(request, env, domain) {
   return emailAllowed(email, domain) ? email : null;
 }
 
-const userJson = u => ({id: u.id, name: u.name, email: u.email, balance: u.balance, is_admin: !!u.is_admin,
+const userJson = (u: UserRow) => ({id: u.id, name: u.name, email: u.email, balance: u.balance, is_admin: !!u.is_admin,
                         notify: u.notify !== 0});
 
-const marketJson = m => ({
+const marketJson = (m: MarketRow) => ({
   id: m.id, question: m.question, description: m.description, creator: m.creator,
   status: m.status, outcome: m.outcome, closes_at: m.closes_at, created: m.created, b: m.b,
   q_yes: m.q_yes, q_no: m.q_no, p_yes: priceYes(m.b, m.q_yes, m.q_no),
@@ -149,41 +210,41 @@ FROM markets m JOIN users u ON u.id = m.creator_id LEFT JOIN groups g ON g.id = 
 const VISIBLE = `(m.group_id IS NULL OR g.is_private = 0 OR EXISTS
   (SELECT 1 FROM group_members gm WHERE gm.group_id = m.group_id AND gm.user_id = ?))`;
 
-const uidOf = ctx => ctx.user ? ctx.user.id : -1;
+const uidOf = (ctx: Ctx): number => ctx.user ? ctx.user.id : -1;
 
 // A market the person can't see looks the same as one that doesn't exist.
-async function getMarket(db, id, uid) {
-  const m = await db.prepare(MARKET_SELECT + " WHERE m.id = ? AND " + VISIBLE).bind(id, uid).first();
+async function getMarket(db: D1Database, id: number, uid: number): Promise<MarketRow> {
+  const m = await db.prepare(MARKET_SELECT + " WHERE m.id = ? AND " + VISIBLE).bind(id, uid).first<MarketRow>();
   if (!m) throw new ApiError(404, "No such market.");
   return m;
 }
 
-function textField(data, key, lo, hi, label) {
-  let v = data[key];
-  if (typeof v !== "string") throw new ApiError(400, `${label} is required.`);
-  v = v.trim();
+function textField(data: Body, key: string, lo: number, hi: number, label: string): string {
+  const raw = data[key];
+  if (typeof raw !== "string") throw new ApiError(400, `${label} is required.`);
+  const v = raw.trim();
   if (v.length < lo || v.length > hi) throw new ApiError(400, `${label} must be ${lo}-${hi} characters.`);
   return v;
 }
 
-function numberField(data, key, label) {
+function numberField(data: Body, key: string, label: string): number {
   const v = data[key];
   if (typeof v !== "number" || !Number.isFinite(v)) throw new ApiError(400, `${label} must be a number.`);
   return v;
 }
 
 // Fails the surrounding batch unless the market is still open at the version we read.
-const guard = (db, id, version) => db.prepare(
+const guard = (db: D1Database, id: number, version: number): D1PreparedStatement => db.prepare(
   `INSERT INTO guard (ok) SELECT NULL WHERE NOT EXISTS
      (SELECT 1 FROM markets WHERE id = ? AND version = ? AND status = 'open')`).bind(id, version);
 
 // Runs `attempt` again if another write changed the market in between.
-async function withRetry(attempt) {
+async function withRetry<T>(attempt: () => Promise<T>): Promise<T> {
   for (let i = 0; ; i++) {
     try {
       return await attempt();
     } catch (e) {
-      const msg = String(e && e.message);
+      const msg = messageOf(e);
       if (msg.includes("guard.ok")) {
         if (i < 5) continue;
         throw new ApiError(409, "This market is busy. Try again.");
@@ -196,7 +257,7 @@ async function withRetry(attempt) {
 
 // ---- endpoints ------------------------------------------------------------------
 
-async function join(ctx, data) {
+async function join(ctx: Ctx, data: Body) {
   if (ctx.user) throw new ApiError(409, "You already have an account.");
   const name = textField(data, "name", 2, 40, "Display name");
   try {
@@ -205,26 +266,27 @@ async function join(ctx, data) {
        VALUES (?, ?, ?, (SELECT COUNT(*) = 0 FROM users), ?, lower(hex(randomblob(16))))`)
       .bind(ctx.email, name, START_BALANCE, now()).run();
   } catch (e) {
-    if (String(e.message).includes("UNIQUE")) throw new ApiError(409, "You already have an account.");
+    if (messageOf(e).includes("UNIQUE")) throw new ApiError(409, "You already have an account.");
     throw e;
   }
-  const u = await ctx.db.prepare("SELECT * FROM users WHERE email = ?").bind(ctx.email).first();
+  const u = await ctx.db.prepare("SELECT * FROM users WHERE email = ?").bind(ctx.email).first<UserRow>();
+  if (!u) throw new Error("The new account wasn't saved.");
   return {user: userJson(u)};
 }
 
-async function me(ctx) {
+async function me(ctx: Ctx) {
   return {user: ctx.user ? userJson(ctx.user) : null, email: ctx.email};
 }
 
-async function listMarkets(ctx) {
+async function listMarkets(ctx: Ctx) {
   const {results} = await ctx.db.prepare(MARKET_SELECT + " WHERE " + VISIBLE +
-    " ORDER BY m.status = 'open' DESC, m.created DESC").bind(uidOf(ctx)).all();
+    " ORDER BY m.status = 'open' DESC, m.created DESC").bind(uidOf(ctx)).all<MarketRow>();
   return {markets: results.map(marketJson)};
 }
 
-async function marketDetail(ctx, id) {
+async function marketDetail(ctx: Ctx, id: number) {
   const m = await getMarket(ctx.db, id, uidOf(ctx));
-  const [hist, recent, pos] = await ctx.db.batch([
+  const [hist, recent, pos] = await ctx.db.batch<Record<string, unknown>>([
     ctx.db.prepare(`SELECT ts, p FROM (SELECT id, ts, p_yes_after AS p FROM trades WHERE market_id = ?
                     ORDER BY id DESC LIMIT 1000) ORDER BY id`).bind(id), // the chart shows the latest 1,000 trades
     ctx.db.prepare(`SELECT u.name, t.side, t.shares, t.credits, t.ts FROM trades t
@@ -234,53 +296,54 @@ async function marketDetail(ctx, id) {
   return {
     market: marketJson(m),
     can_resolve: !!ctx.user && (!!ctx.user.is_admin || m.group_owner === ctx.user.id),
-    history: [{ts: m.created, p: 0.5}, ...hist.results],
-    trades: recent.results,
-    position: pos.results[0] || {yes: 0, no: 0},
+    history: [{ts: m.created, p: 0.5}, ...hist!.results],
+    trades: recent!.results,
+    position: pos!.results[0] || {yes: 0, no: 0},
   };
 }
 
-async function createMarket(ctx, data) {
+async function createMarket(ctx: Ctx, data: Body) {
+  const user = account(ctx);
   const question = typeof data.question === "string" ? data.question.trim() : "";
   if (!question) throw new ApiError(400, "Question is required.");
   const description = textField(data, "description", 0, 2000, "Resolution criteria");
   const closesAt = numberField(data, "closes_at", "Closing time");
   if (closesAt <= now()) throw new ApiError(400, "Closing time must be in the future.");
   if (closesAt > now() + 10 * 365 * 86400) throw new ApiError(400, "Closing time is too far away.");
-  let groupId = null;
+  let groupId: number | null = null;
   if (data.group_id != null) {
     groupId = numberField(data, "group_id", "Group");
     const member = Number.isSafeInteger(groupId) && await ctx.db.prepare(
-      "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?").bind(groupId, ctx.user.id).first();
+      "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?").bind(groupId, user.id).first();
     if (!member) throw new ApiError(403, "Join that group before adding a market to it.");
   }
   const res = await ctx.db.prepare(
     "INSERT INTO markets (question, description, creator_id, b, closes_at, created, group_id) VALUES (?, ?, ?, ?, ?, ?, ?)")
-    .bind(question, description, ctx.user.id, LIQUIDITY, closesAt, now(), groupId).run();
+    .bind(question, description, user.id, LIQUIDITY, closesAt, now(), groupId).run();
   ctx.later(notifyNewMarket(ctx.env, ctx.db, res.meta.last_row_id));
   if (!ctx.env.DEV_EMAIL) ctx.later(prepareCard(ctx.env, res.meta.last_row_id)); // not in local development: it starts a browser
   return {id: res.meta.last_row_id};
 }
 
-async function trade(ctx, id, data) {
-  const {db} = ctx, uid = ctx.user.id;
+async function trade(ctx: Ctx, id: number, data: Body) {
+  const {db} = ctx, uid = account(ctx).id;
   const side = data.side, action = data.action;
-  if (!["yes", "no"].includes(side) || !["buy", "sell"].includes(action)) throw new ApiError(400, "Bad trade.");
+  if ((side !== "yes" && side !== "no") || (action !== "buy" && action !== "sell")) throw new ApiError(400, "Bad trade.");
   const amount = numberField(data, "amount", action === "buy" ? "Amount" : "Shares");
 
   return withRetry(async () => {
     const m = await getMarket(db, id, uid);
     if (m.status !== "open") throw new ApiError(400, "This market is resolved.");
     if (m.closes_at <= now()) throw new ApiError(400, "Trading has closed on this market.");
-    const [userRow, pos] = await db.batch([
+    const [userRow, pos] = await db.batch<{balance: number} & Position>([
       db.prepare("SELECT balance FROM users WHERE id = ?").bind(uid),
       db.prepare("SELECT yes, no FROM positions WHERE user_id = ? AND market_id = ?").bind(uid, id),
     ]);
-    const balance = userRow.results[0].balance;
-    const held = pos.results[0] ? pos.results[0][side] : 0;
+    const balance = userRow?.results[0]?.balance ?? 0;
+    const held = pos?.results[0]?.[side] ?? 0;
     let [qSide, qOther] = side === "yes" ? [m.q_yes, m.q_no] : [m.q_no, m.q_yes];
 
-    let deltaShares, deltaBalance;
+    let deltaShares: number, deltaBalance: number;
     if (action === "buy") {
       if (amount < 1) throw new ApiError(400, "Minimum buy is 1 credit.");
       if (amount > balance + 1e-9) throw new ApiError(400, "You don't have that many credits.");
@@ -322,14 +385,14 @@ async function trade(ctx, id, data) {
   });
 }
 
-async function resolve(ctx, id, data) {
-  const {db} = ctx;
+async function resolve(ctx: Ctx, id: number, data: Body) {
+  const {db} = ctx, user = account(ctx);
   const outcome = data.outcome;
-  if (!["yes", "no"].includes(outcome)) throw new ApiError(400, "Outcome must be yes or no.");
+  if (outcome !== "yes" && outcome !== "no") throw new ApiError(400, "Outcome must be yes or no.");
   return withRetry(async () => {
-    const m = await getMarket(db, id, ctx.user.id);
+    const m = await getMarket(db, id, user.id);
     // The admin resolves campus-wide markets; a group's owner can also resolve that group's markets.
-    if (!ctx.user.is_admin && m.group_owner !== ctx.user.id) {
+    if (!user.is_admin && m.group_owner !== user.id) {
       throw new ApiError(403, m.group_id ? "Only the group's owner or the admin can resolve this." : "Only the admin can resolve markets.");
     }
     if (m.status !== "open") throw new ApiError(400, "Already resolved.");
@@ -347,37 +410,39 @@ async function resolve(ctx, id, data) {
   });
 }
 
-async function portfolio(ctx) {
+async function portfolio(ctx: Ctx) {
+  type Held = Position & Pick<MarketRow, "id" | "question" | "status" | "outcome" | "b" | "q_yes" | "q_no">;
   const {results} = await ctx.db.prepare(
     `SELECT p.yes, p.no, m.id, m.question, m.status, m.outcome, m.b, m.q_yes, m.q_no
      FROM positions p JOIN markets m ON m.id = p.market_id
-     WHERE p.user_id = ? AND (p.yes > 0.005 OR p.no > 0.005) ORDER BY m.status, m.id DESC`).bind(ctx.user.id).all();
+     WHERE p.user_id = ? AND (p.yes > 0.005 OR p.no > 0.005) ORDER BY m.status, m.id DESC`).bind(account(ctx).id).all<Held>();
   return {positions: results.map(r => {
     const p = priceYes(r.b, r.q_yes, r.q_no);
-    const value = r.status === "open" ? r.yes * p + r.no * (1 - p) : r[r.outcome];
+    const value = r.status === "open" || !r.outcome ? r.yes * p + r.no * (1 - p) : r[r.outcome];
     return {market_id: r.id, question: r.question, status: r.status, outcome: r.outcome,
             yes: r.yes, no: r.no, p_yes: p, value};
   })};
 }
 
 // Everyone ranked by cash plus open positions at current prices.
-async function ranking(db) {
-  const [pos, users] = await db.batch([
+async function ranking(db: D1Database): Promise<Ranked[]> {
+  type Row = Position & {user_id: number; b: number; q_yes: number; q_no: number; id: number; name: string; balance: number};
+  const [pos, users] = await db.batch<Row>([
     db.prepare(`SELECT p.user_id, p.yes, p.no, m.b, m.q_yes, m.q_no FROM positions p
                 JOIN markets m ON m.id = p.market_id WHERE m.status = 'open'`),
     db.prepare("SELECT id, name, balance FROM users"),
   ]);
-  const holdings = {};
-  for (const r of pos.results) {
+  const holdings: Record<number, number> = {};
+  for (const r of pos!.results) {
     const p = priceYes(r.b, r.q_yes, r.q_no);
     holdings[r.user_id] = (holdings[r.user_id] || 0) + r.yes * p + r.no * (1 - p);
   }
-  const board = users.results.map(r => ({id: r.id, name: r.name, balance: r.balance,
+  const board = users!.results.map(r => ({id: r.id, name: r.name, balance: r.balance,
                                          net_worth: r.balance + (holdings[r.id] || 0)}));
   return board.sort((a, b) => b.net_worth - a.net_worth);
 }
 
-async function leaderboard(ctx) {
+async function leaderboard(ctx: Ctx) {
   return {leaderboard: await ranking(ctx.db), start_balance: START_BALANCE};
 }
 
@@ -385,14 +450,17 @@ async function leaderboard(ctx) {
 // Sent through Resend (resend.com). Needs the RESEND_API_KEY secret plus MAIL_FROM and SITE_URL;
 // without them nothing is sent and everything else works as usual.
 
-const esc = s => String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-const oneLine = s => String(s).replace(/\s+/g, " ").trim();
-const mailReady = env => !!(env.RESEND_API_KEY && env.MAIL_FROM && env.SITE_URL);
-const site = env => String(env.SITE_URL).replace(/\/+$/, "");
+const ESCAPES: Record<string, string> = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"};
+const esc = (s: unknown): string => String(s).replace(/[&<>"']/g, c => ESCAPES[c] ?? c);
+const oneLine = (s: unknown): string => String(s).replace(/\s+/g, " ").trim();
+const mailReady = (env: Env): boolean => !!(env.RESEND_API_KEY && env.MAIL_FROM && env.SITE_URL);
+const site = (env: Env): string => String(env.SITE_URL).replace(/\/+$/, "");
 
-// messages: [{to, token, subject, heading, lines: [text], link, linkText}], one per person,
-// because each carries that person's own unsubscribe link.
-async function sendEmails(env, messages) {
+/** One email to one person; `token` is the secret in their unsubscribe link. */
+interface Message { to: string; token: string; subject: string; heading: string; lines: string[]; link: string; linkText: string; }
+
+// One message per person, because each carries that person's own unsubscribe link.
+async function sendEmails(env: Env, messages: Message[]): Promise<{sent: number; error?: string}> {
   if (!mailReady(env)) return {sent: 0, error: "Email isn't set up yet."};
   let sent = 0;
   for (let i = 0; i < messages.length; i += 100) { // Resend takes up to 100 emails per request
@@ -423,19 +491,20 @@ ${m.lines.map(l => `<p style="font-size:15px;line-height:1.5;margin:0 0 12px">${
 }
 
 // A new market emails everyone it's for (a group's members, or the whole campus), except its creator.
-async function notifyNewMarket(env, db, id) {
+async function notifyNewMarket(env: Env, db: D1Database, id: number): Promise<void> {
   if (!mailReady(env)) return;
-  const m = await db.prepare(MARKET_SELECT + " WHERE m.id = ?").bind(id).first();
+  const m = await db.prepare(MARKET_SELECT + " WHERE m.id = ?").bind(id).first<MarketRow>();
   if (!m) return;
   // Someone creating markets in bulk shouldn't be able to flood inboxes: only their first three an hour send email.
   const recent = await db.prepare("SELECT COUNT(*) AS n FROM markets WHERE creator_id = ? AND created > ?")
-    .bind(m.creator_id, now() - 3600).first();
-  if (recent.n > 3) return;
+    .bind(m.creator_id, now() - 3600).first<{n: number}>();
+  if (recent && recent.n > 3) return;
   const {results} = await db.prepare(m.group_id
     ? `SELECT u.email, u.unsub_token FROM users u JOIN group_members gm ON gm.user_id = u.id
        WHERE gm.group_id = ?1 AND u.notify = 1 AND u.unsub_token IS NOT NULL AND u.id != ?2`
     : `SELECT u.email, u.unsub_token FROM users u
-       WHERE ?1 IS NULL AND u.notify = 1 AND u.unsub_token IS NOT NULL AND u.id != ?2`).bind(m.group_id, m.creator_id).all();
+       WHERE ?1 IS NULL AND u.notify = 1 AND u.unsub_token IS NOT NULL AND u.id != ?2`)
+    .bind(m.group_id, m.creator_id).all<{email: string; unsub_token: string}>();
   const lines = [`${m.creator} opened a new market${m.group_id ? ` in ${m.group_name}` : ""}. It starts at 50% and trading closes ${dateText(m.closes_at)}.`];
   if (m.description) lines.push(oneLine(m.description).slice(0, 300));
   const out = await sendEmails(env, results.map(u => ({
@@ -445,16 +514,18 @@ async function notifyNewMarket(env, db, id) {
 }
 
 // A resolution emails everyone who held shares in the market, with what they were paid.
-async function notifyResolved(env, db, id) {
+async function notifyResolved(env: Env, db: D1Database, id: number): Promise<void> {
   if (!mailReady(env)) return;
-  const m = await db.prepare(MARKET_SELECT + " WHERE m.id = ?").bind(id).first();
-  if (!m || m.status !== "resolved") return;
+  const m = await db.prepare(MARKET_SELECT + " WHERE m.id = ?").bind(id).first<MarketRow>();
+  if (!m || m.status !== "resolved" || !m.outcome) return;
+  const outcome = m.outcome;
   const {results} = await db.prepare(
     `SELECT u.email, u.unsub_token, p.yes, p.no FROM positions p JOIN users u ON u.id = p.user_id
-     WHERE p.market_id = ? AND (p.yes > 0.005 OR p.no > 0.005) AND u.notify = 1 AND u.unsub_token IS NOT NULL`).bind(id).all();
-  const OUT = m.outcome.toUpperCase();
+     WHERE p.market_id = ? AND (p.yes > 0.005 OR p.no > 0.005) AND u.notify = 1 AND u.unsub_token IS NOT NULL`)
+    .bind(id).all<Position & {email: string; unsub_token: string}>();
+  const OUT = outcome.toUpperCase();
   const out = await sendEmails(env, results.map(u => {
-    const paid = Math.round(u[m.outcome]);
+    const paid = Math.round(u[outcome]);
     const held = [u.yes > 0.005 && `${Math.round(u.yes)} YES`, u.no > 0.005 && `${Math.round(u.no)} NO`].filter(Boolean).join(" and ");
     return {to: u.email, token: u.unsub_token, subject: `Resolved ${OUT}: ${m.question}`,
       heading: `Resolved ${OUT}: ${m.question}`,
@@ -464,38 +535,41 @@ async function notifyResolved(env, db, id) {
   if (out.error) console.error("resolution email:", out.error);
 }
 
-async function saveSettings(ctx, data) {
+async function saveSettings(ctx: Ctx, data: Body) {
+  const user = account(ctx);
   if (typeof data.notify !== "boolean") throw new ApiError(400, "Bad setting.");
-  await ctx.db.prepare("UPDATE users SET notify = ? WHERE id = ?").bind(data.notify ? 1 : 0, ctx.user.id).run();
-  return {user: userJson({...ctx.user, notify: data.notify ? 1 : 0})};
+  await ctx.db.prepare("UPDATE users SET notify = ? WHERE id = ?").bind(data.notify ? 1 : 0, user.id).run();
+  return {user: userJson({...user, notify: data.notify ? 1 : 0})};
 }
 
 // Admin only: send yourself one email, and get back exactly what the mail service said.
-async function adminTestEmail(ctx) {
-  if (!ctx.user.is_admin) throw new ApiError(403, "Only the admin can do this.");
-  let token = ctx.user.unsub_token;
+async function adminTestEmail(ctx: Ctx) {
+  const user = account(ctx);
+  if (!user.is_admin) throw new ApiError(403, "Only the admin can do this.");
+  let token = user.unsub_token;
   if (!token) {
-    await ctx.db.prepare("UPDATE users SET unsub_token = lower(hex(randomblob(16))) WHERE id = ?").bind(ctx.user.id).run();
-    token = (await ctx.db.prepare("SELECT unsub_token FROM users WHERE id = ?").bind(ctx.user.id).first()).unsub_token;
+    await ctx.db.prepare("UPDATE users SET unsub_token = lower(hex(randomblob(16))) WHERE id = ?").bind(user.id).run();
+    token = await ctx.db.prepare("SELECT unsub_token FROM users WHERE id = ?").bind(user.id).first<string>("unsub_token");
   }
-  const out = await sendEmails(ctx.env, [{to: ctx.user.email, token, subject: "Cauldet test email",
+  if (!token) throw new Error("No unsubscribe token.");
+  const out = await sendEmails(ctx.env, [{to: user.email, token, subject: "Cauldet test email",
     heading: "Email is working", lines: ["This is a test from the People page. New markets and resolutions will arrive like this."],
     link: `${ctx.env.SITE_URL ? site(ctx.env) : ""}/#/`, linkText: "Open Cauldet"}]);
   if (out.error) throw new ApiError(502, out.error);
-  return {ok: true, to: ctx.user.email};
+  return {ok: true, to: user.email};
 }
 
 // The page behind an email's unsubscribe link. Looking at it changes nothing (mail scanners
 // open links); pressing the button, or a mail app's own one-click unsubscribe, does.
-async function unsubscribe(request, env, url) {
+async function unsubscribe(request: Request, env: Env, url: URL): Promise<Response> {
   const token = url.searchParams.get("t") || "";
-  const page = (title, body, status = 200) => new Response(
+  const page = (title: string, body: string, status = 200) => new Response(
     `<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title} · Cauldet</title><body style="font-family:Helvetica,Arial,sans-serif;max-width:420px;margin:15vh auto;padding:0 24px;color:#0a0a0a">
 <p style="font-size:14px"><span style="color:#c41230">&#9679;</span> <b>cauldet</b></p><h1 style="font-weight:500">${title}</h1>${body}</body></html>`,
     {status, headers: {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}});
   const user = /^[a-f0-9]{32}$/.test(token)
-    && await env.DB.prepare("SELECT id, notify FROM users WHERE unsub_token = ?").bind(token).first();
+    && await env.DB.prepare("SELECT id, notify FROM users WHERE unsub_token = ?").bind(token).first<{id: number; notify: number}>();
   if (!user) return page("That link doesn't work", "<p>You can turn emails off from Settings on Cauldet instead.</p>", 404);
   if (request.method === "POST") {
     await env.DB.prepare("UPDATE users SET notify = 0 WHERE id = ?").bind(user.id).run();
@@ -507,17 +581,18 @@ async function unsubscribe(request, env, url) {
 }
 
 // Admin only: every account with its email. Emails are shown to nobody else.
-async function adminUsers(ctx) {
-  if (!ctx.user.is_admin) throw new ApiError(403, "Only the admin can see this.");
+async function adminUsers(ctx: Ctx) {
+  if (!account(ctx).is_admin) throw new ApiError(403, "Only the admin can see this.");
+  type Row = Pick<UserRow, "id" | "name" | "email" | "is_admin" | "created" | "notify"> & {trades: number; last_trade: number | null; groups: number};
   const [{results}, board] = [await ctx.db.prepare(
     `SELECT u.id, u.name, u.email, u.is_admin, u.created, u.notify,
             (SELECT COUNT(*) FROM trades t WHERE t.user_id = u.id) AS trades,
             (SELECT MAX(ts) FROM trades t WHERE t.user_id = u.id) AS last_trade,
             (SELECT COUNT(*) FROM group_members gm WHERE gm.user_id = u.id) AS groups
-     FROM users u ORDER BY u.created`).all(), await ranking(ctx.db)];
+     FROM users u ORDER BY u.created`).all<Row>(), await ranking(ctx.db)];
   const worth = new Map(board.map(r => [r.id, r]));
   return {mail_ready: mailReady(ctx.env), users: results.map(u => ({...u, is_admin: !!u.is_admin, notify: u.notify !== 0,
-    balance: worth.get(u.id).balance, net_worth: worth.get(u.id).net_worth}))};
+    balance: worth.get(u.id)?.balance ?? 0, net_worth: worth.get(u.id)?.net_worth ?? 0}))};
 }
 
 // ---- groups -------------------------------------------------------------------
@@ -530,37 +605,37 @@ SELECT g.id, g.name, g.description, g.is_private, g.owner_id, g.invite_code, u.n
 FROM groups g JOIN users u ON u.id = g.owner_id`;
 
 // The invite code goes only to members: it is what lets someone into a private group.
-const groupJson = (g, uid) => ({
+const groupJson = (g: GroupRow, uid: number) => ({
   id: g.id, name: g.name, description: g.description, is_private: !!g.is_private, owner: g.owner,
   members: g.members, markets: g.markets, is_member: !!g.is_member, is_owner: g.owner_id === uid,
   invite_code: g.is_member ? g.invite_code : undefined,
 });
 
-function inviteCode() {
+function inviteCode(): string {
   const letters = "abcdefghjkmnpqrstuvwxyz"; // letters only, so a code never looks like an id
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), n => letters[n % letters.length]).join("");
 }
 
 // A private group looks the same to outsiders as one that doesn't exist.
-async function getGroup(ctx, id) {
-  const g = await ctx.db.prepare(GROUP_SELECT + " WHERE g.id = ?").bind(uidOf(ctx), id).first();
+async function getGroup(ctx: Ctx, id: number): Promise<GroupRow> {
+  const g = await ctx.db.prepare(GROUP_SELECT + " WHERE g.id = ?").bind(uidOf(ctx), id).first<GroupRow>();
   if (!g || (g.is_private && !g.is_member)) throw new ApiError(404, "No such group.");
   return g;
 }
 
-async function listGroups(ctx) {
+async function listGroups(ctx: Ctx) {
   const uid = uidOf(ctx);
   const {results} = await ctx.db.prepare(GROUP_SELECT + ` WHERE g.is_private = 0 OR EXISTS
       (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ?)
-    ORDER BY is_member DESC, members DESC, g.id DESC`).bind(uid, uid).all();
+    ORDER BY is_member DESC, members DESC, g.id DESC`).bind(uid, uid).all<GroupRow>();
   return {groups: results.map(g => groupJson(g, uid))};
 }
 
-async function createGroup(ctx, data) {
+async function createGroup(ctx: Ctx, data: Body) {
   const name = textField(data, "name", 2, 60, "Group name");
   const description = textField(data, "description", 0, 500, "Description");
   const isPrivate = data.is_private === true ? 1 : 0;
-  const code = inviteCode(), uid = ctx.user.id;
+  const code = inviteCode(), uid = account(ctx).id;
   // One batch: the group and its owner's membership appear together or not at all.
   await ctx.db.batch([
     ctx.db.prepare("INSERT INTO groups (name, description, owner_id, is_private, invite_code, created) VALUES (?, ?, ?, ?, ?, ?)")
@@ -568,61 +643,67 @@ async function createGroup(ctx, data) {
     ctx.db.prepare("INSERT INTO group_members (group_id, user_id, joined) SELECT id, ?, ? FROM groups WHERE invite_code = ?")
       .bind(uid, now(), code),
   ]);
-  const g = await ctx.db.prepare("SELECT id FROM groups WHERE invite_code = ?").bind(code).first();
-  return {id: g.id};
+  const id = await ctx.db.prepare("SELECT id FROM groups WHERE invite_code = ?").bind(code).first<number>("id");
+  if (id == null) throw new Error("The new group wasn't saved.");
+  return {id};
 }
 
-async function groupDetail(ctx, id) {
+async function groupDetail(ctx: Ctx, id: number) {
   const g = await getGroup(ctx, id), uid = uidOf(ctx);
-  const [mk, mem] = await ctx.db.batch([
+  const [mk, mem] = await ctx.db.batch<MarketRow & {user_id: number}>([
     ctx.db.prepare(MARKET_SELECT + " WHERE m.group_id = ? ORDER BY m.status = 'open' DESC, m.created DESC").bind(id),
     ctx.db.prepare("SELECT user_id FROM group_members WHERE group_id = ?").bind(id),
   ]);
-  const ids = new Set(mem.results.map(r => r.user_id));
+  const ids = new Set(mem!.results.map(r => r.user_id));
   return {
     group: groupJson(g, uid),
-    markets: mk.results.map(marketJson),
+    markets: mk!.results.map(marketJson),
     leaderboard: (await ranking(ctx.db)).filter(r => ids.has(r.id)),
     start_balance: START_BALANCE,
   };
 }
 
-const addMember = (ctx, groupId) => ctx.db.prepare(
-  "INSERT OR IGNORE INTO group_members (group_id, user_id, joined) VALUES (?, ?, ?)").bind(groupId, ctx.user.id, now()).run();
+const addMember = (ctx: Ctx, groupId: number) => ctx.db.prepare(
+  "INSERT OR IGNORE INTO group_members (group_id, user_id, joined) VALUES (?, ?, ?)").bind(groupId, account(ctx).id, now()).run();
 
 // Public groups: anyone with an account can join. Private groups need the invite link.
-async function joinGroup(ctx, id) {
+async function joinGroup(ctx: Ctx, id: number) {
   const g = await getGroup(ctx, id);
   if (g.is_private && !g.is_member) throw new ApiError(403, "This group is invite-only.");
   await addMember(ctx, id);
   return {id};
 }
 
-async function invitePreview(ctx, code) {
-  const g = await ctx.db.prepare(GROUP_SELECT + " WHERE g.invite_code = ?").bind(uidOf(ctx), code).first();
+async function invitePreview(ctx: Ctx, code: string) {
+  const g = await ctx.db.prepare(GROUP_SELECT + " WHERE g.invite_code = ?").bind(uidOf(ctx), code).first<GroupRow>();
   if (!g) throw new ApiError(404, "That invite link doesn't work.");
   return {group: {id: g.id, name: g.name, description: g.description, owner: g.owner,
                   members: g.members, is_private: !!g.is_private, is_member: !!g.is_member}};
 }
 
-async function acceptInvite(ctx, code) {
-  const g = await ctx.db.prepare("SELECT id FROM groups WHERE invite_code = ?").bind(code).first();
-  if (!g) throw new ApiError(404, "That invite link doesn't work.");
-  await addMember(ctx, g.id);
-  return {id: g.id};
+async function acceptInvite(ctx: Ctx, code: string) {
+  const id = await ctx.db.prepare("SELECT id FROM groups WHERE invite_code = ?").bind(code).first<number>("id");
+  if (id == null) throw new ApiError(404, "That invite link doesn't work.");
+  await addMember(ctx, id);
+  return {id};
 }
 
-async function leaveGroup(ctx, id) {
-  const g = await getGroup(ctx, id);
-  if (g.owner_id === ctx.user.id) throw new ApiError(400, "You own this group, so you can't leave it.");
-  await ctx.db.prepare("DELETE FROM group_members WHERE group_id = ? AND user_id = ?").bind(id, ctx.user.id).run();
+async function leaveGroup(ctx: Ctx, id: number) {
+  const g = await getGroup(ctx, id), user = account(ctx);
+  if (g.owner_id === user.id) throw new ApiError(400, "You own this group, so you can't leave it.");
+  await ctx.db.prepare("DELETE FROM group_members WHERE group_id = ? AND user_id = ?").bind(id, user.id).run();
   return {ok: true};
 }
 
 // Who may call a route: anyone (reading is public), someone signed in with a CMU email,
 // or someone who has also picked a display name.
 const PUBLIC = 0, SIGNED_IN = 1, ACCOUNT = 2;
-const ROUTES = [ // method, path pattern, handler, who
+// A handler gets the context, then the ids or codes captured from the path, then (for a POST) the body.
+// Which of those it takes depends on its route, so the arguments are checked there, not by the compiler.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Handler = (ctx: Ctx, ...args: any[]) => Promise<unknown>;
+type Route = [method: "GET" | "POST", path: RegExp, handler: Handler, who: 0 | 1 | 2];
+const ROUTES: Route[] = [ // method, path pattern, handler, who
   ["GET", /^\/api\/me$/, me, PUBLIC],
   ["POST", /^\/api\/join$/, join, SIGNED_IN],
   ["GET", /^\/api\/markets$/, listMarkets, PUBLIC],
@@ -644,24 +725,23 @@ const ROUTES = [ // method, path pattern, handler, who
   ["POST", /^\/api\/invites\/([a-z]{16})\/join$/, acceptInvite, ACCOUNT],
 ];
 
-async function handle(request, env, exec) {
+async function handle(request: Request, env: Env, exec: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
-  // `later` runs something (an email send) after the response has gone out, without failing the request.
-  const later = p => { const q = p.catch(e => console.error(e && e.stack || e)); if (exec && exec.waitUntil) exec.waitUntil(q); };
-  const ctx = {env, later, db: env.DB, domain: (env.ALLOWED_DOMAIN || "cmu.edu").toLowerCase(), email: null, user: null};
-  const json = (code, obj) => {
+  const later = (work: Promise<unknown>) => exec.waitUntil(work.catch(e => console.error(errorText(e))));
+  const ctx: Ctx = {env, later, db: env.DB, domain: (env.ALLOWED_DOMAIN || "cmu.edu").toLowerCase(), email: null, user: null};
+  const json = (code: number, obj: unknown) => {
     const headers = {"Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"};
     return new Response(JSON.stringify(obj), {status: code, headers});
   };
   try {
-    let route, match;
+    let route: Route | undefined, match: RegExpMatchArray | null = null;
     for (const r of ROUTES) {
       match = url.pathname.match(r[1]);
       if (r[0] === request.method && match) { route = r; break; }
     }
-    if (!route) throw new ApiError(404, "Not found.");
+    if (!route || !match) throw new ApiError(404, "Not found.");
 
-    let data;
+    let data: Body | undefined;
     if (request.method === "POST") {
       // Cross-site request forgery: another site can make a signed-in browser send a form-style POST,
       // but not one whose type is exactly application/json, and browsers label where a request came from.
@@ -672,8 +752,10 @@ async function handle(request, env, exec) {
       if (Number(request.headers.get("Content-Length")) > 65536) throw new ApiError(413, "Too large.");
       const text = await request.text();
       if (text.length > 65536) throw new ApiError(413, "Too large.");
-      try { data = JSON.parse(text || "{}"); } catch (e) { throw new ApiError(400, "Bad JSON."); }
-      if (!data || typeof data !== "object" || Array.isArray(data)) throw new ApiError(400, "Bad JSON.");
+      let parsed: unknown;
+      try { parsed = JSON.parse(text || "{}"); } catch (e) { throw new ApiError(400, "Bad JSON."); }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new ApiError(400, "Bad JSON.");
+      data = parsed as Body;
     }
 
     try {
@@ -682,7 +764,7 @@ async function handle(request, env, exec) {
       if (route[3] !== PUBLIC) throw e;
     }
     if (route[3] !== PUBLIC && !ctx.email) throw new ApiError(401, `Sign in with your @${ctx.domain} email first.`);
-    if (ctx.email) ctx.user = await ctx.db.prepare("SELECT * FROM users WHERE email = ?").bind(ctx.email).first();
+    if (ctx.email) ctx.user = await ctx.db.prepare("SELECT * FROM users WHERE email = ?").bind(ctx.email).first<UserRow>();
     if (route[3] === ACCOUNT && !ctx.user) throw new ApiError(403, "Pick a display name first.");
 
     const args = match.slice(1).map(a => /^\d+$/.test(a) ? Number(a) : a); // ids are numbers, invite codes are letters
@@ -690,14 +772,14 @@ async function handle(request, env, exec) {
     return json(200, await route[2](ctx, ...args, data));
   } catch (e) {
     if (e instanceof ApiError) return json(e.code, {error: e.message});
-    console.error(e && e.stack || e);
+    console.error(errorText(e));
     return json(500, {error: "Server error."});
   }
 }
 
 // /login is the one path Cloudflare Access guards. By the time a request reaches here the visitor
 // has proved their email, so keep their Access token in a cookie and send them back to the page.
-async function login(request, env, url) {
+async function login(request: Request, env: Env, url: URL): Promise<Response> {
   const next = url.searchParams.get("next") || "";
   const back = "/#" + (/^\/[a-z0-9/]{0,40}$/.test(next) ? next : "/");
   const headers = new Headers({Location: back, "Cache-Control": "no-store"});
@@ -715,7 +797,7 @@ async function login(request, env, url) {
   return new Response(null, {status: 302, headers});
 }
 
-function logout(env) {
+function logout(env: Env): Response {
   const headers = new Headers({Location: env.DEV_EMAIL ? "/" : "/cdn-cgi/access/logout", "Cache-Control": "no-store"});
   headers.append("Set-Cookie", `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`);
   return new Response(null, {status: 302, headers});
@@ -724,41 +806,45 @@ function logout(env) {
 // ---- link previews ------------------------------------------------------------------
 // Chat apps don't run the page; they read its <meta> tags. So /m/3, /g/2 and /i/<code> serve the
 // normal page with tags describing that market, group or invite, and /og/... serves the picture,
-// photographed from a small web page by Cloudflare's hosted browser (card.js is the fallback).
+// photographed from a small web page by Cloudflare's hosted browser (card.ts is the fallback).
 // Only what a signed-out visitor could see anyway is described: nothing from private groups.
 
-const chance = p => (p < 0.01 ? "<1" : p > 0.99 ? ">99" : Math.round(p * 100)) + "%";
+const chance = (p: number): string => (p < 0.01 ? "<1" : p > 0.99 ? ">99" : Math.round(p * 100)) + "%";
 
-async function publicMarket(db, id) {
-  return Number.isSafeInteger(id) ? db.prepare(MARKET_SELECT + " WHERE m.id = ? AND " + VISIBLE).bind(id, -1).first() : null;
+async function publicMarket(db: D1Database, id: number): Promise<MarketRow | null> {
+  return Number.isSafeInteger(id) ? db.prepare(MARKET_SELECT + " WHERE m.id = ? AND " + VISIBLE).bind(id, -1).first<MarketRow>() : null;
 }
 
-async function previewFor(env, path) {
+/** What a shared link should say about itself. */
+interface Preview { title: string; description: string; image?: string; }
+
+async function previewFor(env: Env, path: string): Promise<Preview | null> {
   const m = path.match(/^\/(m|g)\/(\d{1,15})$/), inv = path.match(/^\/i\/([a-z]{16})$/);
   if (m && m[1] === "m") {
     const mk = await publicMarket(env.DB, Number(m[2]));
     if (!mk) return null;
-    const odds = mk.status === "resolved" ? `Resolved ${mk.outcome.toUpperCase()}` : `${chance(priceYes(mk.b, mk.q_yes, mk.q_no))} chance of YES`;
+    const odds = mk.status === "resolved" ? `Resolved ${(mk.outcome ?? "").toUpperCase()}` : `${chance(priceYes(mk.b, mk.q_yes, mk.q_no))} chance of YES`;
     const when = mk.status === "resolved" ? "" : ` · ${deadlineText(mk)}`;
     return {title: mk.question, description: `${odds}${when} · ${mk.traders} trader${mk.traders === 1 ? "" : "s"} · Cauldet, the CMU prediction market`,
             image: `/og/m/${mk.id}.png`};
   }
   if (m) {
-    const g = await env.DB.prepare("SELECT name, description FROM groups WHERE id = ? AND is_private = 0").bind(Number(m[2])).first();
+    const g = await env.DB.prepare("SELECT name, description FROM groups WHERE id = ? AND is_private = 0")
+      .bind(Number(m[2])).first<{name: string; description: string}>();
     return g && {title: `${g.name} on Cauldet`, description: oneLine(g.description) || "A group on Cauldet, the CMU prediction market."};
   }
   if (inv) {
-    const g = await env.DB.prepare("SELECT name FROM groups WHERE invite_code = ?").bind(inv[1]).first();
+    const g = await env.DB.prepare("SELECT name FROM groups WHERE invite_code = ?").bind(inv[1]).first<{name: string}>();
     return g && {title: `Join ${g.name} on Cauldet`, description: "You're invited to a group on Cauldet, the CMU prediction market."};
   }
   return null;
 }
 
 // The single page, with its preview tags filled in for this address.
-async function page(request, env, url) {
+async function page(request: Request, env: Env, url: URL): Promise<Response> {
   const res = await env.ASSETS.fetch(new Request(new URL("/", url), {headers: request.headers}));
-  let pv = null;
-  try { pv = await previewFor(env, url.pathname); } catch (e) { console.error(e && e.stack || e); }
+  let pv: Preview | null = null;
+  try { pv = await previewFor(env, url.pathname); } catch (e) { console.error(errorText(e)); }
   const image = url.origin + (pv && pv.image || "/og/home.png");
   let rw = new HTMLRewriter().on("head", {element(el) {
     el.append(`<meta property="og:image" content="${esc(image)}"><meta property="og:image:width" content="1200">` +
@@ -766,18 +852,19 @@ async function page(request, env, url) {
       `<meta name="twitter:card" content="summary_large_image">`, {html: true});
   }});
   if (pv) {
-    const set = value => ({element(el) { el.setAttribute("content", value); }});
-    rw = rw.on("title", {element(el) { el.setInnerContent(`${pv.title} · Cauldet`); }})
-      .on('meta[property="og:title"]', set(pv.title))
-      .on('meta[property="og:description"]', set(pv.description))
-      .on('meta[name="description"]', set(pv.description));
+    const {title, description} = pv;
+    const set = (value: string) => ({element(el: Element) { el.setAttribute("content", value); }});
+    rw = rw.on("title", {element(el) { el.setInnerContent(`${title} · Cauldet`); }})
+      .on('meta[property="og:title"]', set(title))
+      .on('meta[property="og:description"]', set(description))
+      .on('meta[name="description"]', set(description));
   }
   return rw.transform(res);
 }
 
 // The preview picture as a small web page, in the site's own style. Cloudflare's hosted browser
 // photographs it at 1200x630.
-function cardHtml(card) {
+function cardHtml(card: Card): string {
   const head = `<!DOCTYPE html><html><head><meta charset="utf-8">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@300;500;600&display=block">
 <style>
@@ -801,26 +888,29 @@ function cardHtml(card) {
   if (card.question == null) {
     return head + `<div class="home">cmu prediction<br>market</div><div class="rule"></div></body></html>`;
   }
-  const share = card.outcome ? (card.outcome === "yes" ? 1 : 0) : card.p;
+  const p = card.p ?? 0.5, share = card.outcome ? (card.outcome === "yes" ? 1 : 0) : p;
   return head + `<div class="q${card.question.length > 90 ? " long" : ""}">${esc(card.question)}</div>
-<div class="row"><div class="big">${esc(card.outcome ? card.outcome.toUpperCase() : chance(card.p))}</div>
-<div class="label">${card.outcome ? "resolved" : "chance of YES"}</div><div class="when">${esc(card.when)}</div></div>
+<div class="row"><div class="big">${esc(card.outcome ? card.outcome.toUpperCase() : chance(p))}</div>
+<div class="label">${card.outcome ? "resolved" : "chance of YES"}</div><div class="when">${esc(card.when ?? "")}</div></div>
 <div class="meter"><i style="width:${(share * 100).toFixed(1)}%"></i></div></body></html>`;
 }
 
 // What a market's (or the site's) picture should currently show; null if it has no public picture.
-async function cardFor(env, id) {
+/** A picture to draw, and a signature of what it shows (to tell when a kept copy is out of date). */
+interface Wanted { card: Card; sig: string; }
+
+async function cardFor(env: Env, id: number): Promise<Wanted | null> {
   if (id === 0) return {card: {}, sig: "home-2"};
   const mk = await publicMarket(env.DB, id);
   if (!mk) return null;
-  const card = {question: mk.question, p: priceYes(mk.b, mk.q_yes, mk.q_no), outcome: mk.status === "resolved" ? mk.outcome : null,
-                when: deadlineText(mk)};
-  return {card, sig: JSON.stringify([3, card.question, card.outcome || chance(card.p), card.when])};
+  const p = priceYes(mk.b, mk.q_yes, mk.q_no);
+  const card: Card = {question: mk.question, p, outcome: mk.status === "resolved" ? mk.outcome : null, when: deadlineText(mk)};
+  return {card, sig: JSON.stringify([3, card.question, card.outcome || chance(p), card.when])};
 }
 
 // Photographs the card with the hosted browser and keeps the picture. Throws if the browser
 // isn't available (not set up, or over the day's allowance).
-async function renderCard(env, id, want) {
+async function renderCard(env: Env, id: number, want: Wanted): Promise<ArrayBuffer> {
   if (!env.BROWSER) throw new Error("No browser binding.");
   // The browser opens the card as a real page (/card/...) and waits for the network to go quiet,
   // so the typeface has loaded before the photo. Local development hands it the HTML directly.
@@ -834,45 +924,45 @@ async function renderCard(env, id, want) {
 }
 
 // Draws a market's picture ahead of time, so it's ready when the link is first shared.
-async function prepareCard(env, id) {
+async function prepareCard(env: Env, id: number): Promise<void> {
   const want = await cardFor(env, id);
   if (want) await renderCard(env, id, want);
 }
 
 // The card as a page, for the hosted browser to photograph.
-async function cardPage(env, path) {
+async function cardPage(env: Env, path: string): Promise<Response> {
   const m = path.match(/^\/card\/(\d{1,15})$/);
   const want = m && await cardFor(env, Number(m[1]));
   if (!want) return new Response("Not found", {status: 404});
   return new Response(cardHtml(want.card), {headers: {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}});
 }
 
-async function previewImage(env, path, exec) {
+async function previewImage(env: Env, path: string, exec: ExecutionContext): Promise<Response> {
   const m = path.match(/^\/og\/m\/(\d{1,15})\.png$/);
   if (!m && path !== "/og/home.png") return new Response("Not found", {status: 404});
   const id = m ? Number(m[1]) : 0;
   const want = await cardFor(env, id);
   if (!want) return new Response("Not found", {status: 404});
   // Prices move, so apps may keep a market's picture for five minutes only.
-  const send = (png, age) => new Response(png, {headers: {"Content-Type": "image/png", "Cache-Control": `public, max-age=${age}`}});
+  const send = (png: ArrayBuffer | Uint8Array | Blob, age: number) => new Response(png, {headers: {"Content-Type": "image/png", "Cache-Control": `public, max-age=${age}`}});
   const fresh = m ? 300 : 86400;
-  const kept = await env.DB.prepare("SELECT sig, png FROM cards WHERE id = ?").bind(id).first();
-  const quietly = p => p.catch(e => console.error("card:", e && e.message || e));
+  const kept = await env.DB.prepare("SELECT sig, png FROM cards WHERE id = ?").bind(id).first<{sig: string; png: ArrayLike<number>}>();
+  const quietly = (work: Promise<unknown>) => work.catch(e => console.error("card:", messageOf(e)));
   if (kept) {
     // Out of date? Send the one we have straight away and redraw it for next time.
-    if (kept.sig !== want.sig && exec) exec.waitUntil(quietly(renderCard(env, id, want)));
+    if (kept.sig !== want.sig) exec.waitUntil(quietly(renderCard(env, id, want)));
     return send(new Uint8Array(kept.png), kept.sig === want.sig ? fresh : 60);
   }
   try {
     return send(await renderCard(env, id, want), fresh);
   } catch (e) { // no browser right now: fall back to the plain hand-drawn picture, and don't keep it
-    console.error("card:", e && e.message || e);
+    console.error("card:", messageOf(e));
     return send(await cardPng(want.card), 60);
   }
 }
 
 export default {
-  async fetch(request, env, exec) {
+  async fetch(request: Request, env: Env, exec: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (url.hostname === "polycmu.adam.cm") { // the site's old address
       url.hostname = "cauldet.adam.cm"; url.protocol = "https:";
@@ -894,4 +984,4 @@ export default {
     if (url.pathname === "/" || /^\/(m|g|i)\/[a-z0-9]+$/.test(url.pathname)) return page(request, env, url);
     return env.ASSETS.fetch(request);
   },
-};
+} satisfies ExportedHandler<Env>;

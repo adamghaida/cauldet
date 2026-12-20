@@ -6,7 +6,7 @@
 
 ## How I checked it
 
-- [ ] `npm test` passes
+- [ ] `npm run typecheck` and `npm test` pass
 - [ ] I tried it locally with `npm run dev`
 - [ ] If the database changed: `schema.sql` and a new file in `migrations/` are both updated
 - [ ] `wrangler.toml` deployment settings are untouched

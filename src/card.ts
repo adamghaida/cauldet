@@ -7,7 +7,7 @@ const WHITE = 0, INK = 1, RED = 2, LINE = 3, MUTED = 4;
 const PALETTE = [[255, 255, 255], [10, 10, 10], [196, 18, 48], [228, 228, 228], [92, 92, 92]];
 
 // A 5x7 pixel font, drawn large. Capitals, digits and common punctuation only.
-const FONT = {};
+const FONT: Record<string, string[]> = {};
 const GLYPHS = `
 A .###. #...# #...# ##### #...# #...# #...#
 B ####. #...# #...# ####. #...# #...# ####.
@@ -64,15 +64,15 @@ Z ##### ....# ...#. ..#.. .#... #.... #####
 `;
 for (const row of GLYPHS.trim().split("\n")) {
   const [ch, ...lines] = row.split(" ");
-  FONT[ch] = lines;
+  if (ch) FONT[ch] = lines;
 }
 
-function rect(px, x, y, w, h, colour) {
+function rect(px: Uint8Array, x: number, y: number, w: number, h: number, colour: number): void {
   const x1 = Math.min(W, x + w), y1 = Math.min(H, y + h);
   for (let j = Math.max(0, y); j < y1; j++) px.fill(colour, j * W + Math.max(0, x), j * W + x1);
 }
 
-function disc(px, cx, cy, r, colour) {
+function disc(px: Uint8Array, cx: number, cy: number, r: number, colour: number): void {
   for (let j = -r; j <= r; j++) {
     const half = Math.round(Math.sqrt(r * r - j * j));
     rect(px, cx - half, cy + j, half * 2, 1, colour);
@@ -80,14 +80,14 @@ function disc(px, cx, cy, r, colour) {
 }
 
 // Each character is 5 font pixels wide plus 1 of spacing; `size` is how big a font pixel is drawn.
-const textWidth = (text, size) => text.length * 6 * size - size;
+const textWidth = (text: string, size: number): number => text.length * 6 * size - size;
 
-function text(px, str, x, y, size, colour) {
+function text(px: Uint8Array, str: string, x: number, y: number, size: number, colour: number): void {
   for (const ch of str) {
     const glyph = FONT[ch];
     if (glyph) {
       for (let r = 0; r < 7; r++) for (let c = 0; c < 5; c++) {
-        if (glyph[r][c] === "#") rect(px, x + c * size, y + r * size, size, size, colour);
+        if (glyph[r]?.[c] === "#") rect(px, x + c * size, y + r * size, size, size, colour);
       }
     }
     x += 6 * size;
@@ -95,8 +95,8 @@ function text(px, str, x, y, size, colour) {
 }
 
 // Splits a question into at most `maxLines` lines of `perLine` characters, ending with "..." if cut.
-function wrap(str, perLine, maxLines) {
-  const lines = [];
+function wrap(str: string, perLine: number, maxLines: number): string[] {
+  const lines: string[] = [];
   let line = "";
   for (const word of str.split(" ")) {
     if (line && (line + " " + word).length > perLine) { lines.push(line); line = ""; }
@@ -106,7 +106,7 @@ function wrap(str, perLine, maxLines) {
   if (line) lines.push(line);
   if (lines.length > maxLines) {
     lines.length = maxLines;
-    lines[maxLines - 1] = lines[maxLines - 1].slice(0, perLine - 3).trimEnd() + "...";
+    lines[maxLines - 1] = (lines[maxLines - 1] ?? "").slice(0, perLine - 3).trimEnd() + "...";
   }
   return lines;
 }
@@ -118,18 +118,18 @@ const CRC = new Uint32Array(256).map((_, n) => {
   return n >>> 0;
 });
 
-function chunk(type, data) {
+function chunk(type: string, data: Uint8Array): Uint8Array {
   const out = new Uint8Array(12 + data.length), view = new DataView(out.buffer);
   view.setUint32(0, data.length);
   for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
   out.set(data, 8);
   let crc = 0xffffffff;
-  for (let i = 4; i < 8 + data.length; i++) crc = CRC[(crc ^ out[i]) & 255] ^ (crc >>> 8);
+  for (let i = 4; i < 8 + data.length; i++) crc = CRC[(crc ^ out[i]!) & 255]! ^ (crc >>> 8);
   view.setUint32(8 + data.length, (crc ^ 0xffffffff) >>> 0);
   return out;
 }
 
-async function png(px) {
+async function png(px: Uint8Array): Promise<Blob> {
   const raw = new Uint8Array((W + 1) * H); // each row: a zero "no filter" byte, then one palette index per pixel
   for (let y = 0; y < H; y++) raw.set(px.subarray(y * W, (y + 1) * W), y * (W + 1) + 1);
   const packed = new Uint8Array(await new Response(
@@ -143,9 +143,18 @@ async function png(px) {
   ]);
 }
 
-// card: {question, p (chance of YES, 0-1), outcome ("yes"/"no" once resolved), when ("Closes Jan 1, 2027")},
-// or {} for the site's own card.
-export async function cardPng(card) {
+/** What a preview picture shows. With no question it is the site's own card. */
+export interface Card {
+  question?: string;
+  /** Chance of YES, 0 to 1. */
+  p?: number;
+  /** Set once the market is resolved. */
+  outcome?: "yes" | "no" | null;
+  /** For example "Closes Jan 1, 2027". */
+  when?: string;
+}
+
+export async function cardPng(card: Card): Promise<Blob> {
   const px = new Uint8Array(W * H); // all WHITE
   const M = 80;
   disc(px, M + 14, M + 17, 14, RED);
@@ -165,8 +174,9 @@ export async function cardPng(card) {
     wrap(drawable, 28, 3).forEach((line, i) => text(px, line, M, 160 + i * 62, 6, INK));
   }
 
+  const p = card.p ?? 0.5;
   const big = card.outcome ? card.outcome.toUpperCase()
-    : card.p < 0.01 ? "<1%" : card.p > 0.99 ? ">99%" : Math.round(card.p * 100) + "%";
+    : p < 0.01 ? "<1%" : p > 0.99 ? ">99%" : Math.round(p * 100) + "%";
   text(px, big, M, 366, 24, card.outcome ? INK : RED);
   text(px, card.outcome ? "RESOLVED" : "CHANCE OF YES", M + textWidth(big, 24) + 44, 499, 5, MUTED);
   if (card.when) { // the deadline, right-aligned above the meter
@@ -174,7 +184,7 @@ export async function cardPng(card) {
     text(px, when, W - M - textWidth(when, 4), 506, 4, INK);
   }
 
-  const full = W - 2 * M, share = card.outcome ? (card.outcome === "yes" ? 1 : 0) : card.p;
+  const full = W - 2 * M, share = card.outcome ? (card.outcome === "yes" ? 1 : 0) : p;
   rect(px, M, 572, full, 10, LINE);
   rect(px, M, 572, Math.round(full * share), 10, RED);
   return png(px);

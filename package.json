@@ -4,14 +4,21 @@
   "description": "A small play-money prediction market for a campus, on Cloudflare Workers and D1.",
   "private": true,
   "license": "MIT",
+  "type": "module",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
+    "build": "esbuild web/app.ts --bundle --format=iife --target=es2020 --outfile=public/app.js",
+    "types": "wrangler types --include-env=false src/worker-runtime.d.ts",
+    "typecheck": "npm run types && tsc -p . && tsc -p web && tsc -p test",
+    "test": "node test/smoke.ts",
     "db:local": "wrangler d1 execute polycmu --local --file=schema.sql",
-    "db:remote": "wrangler d1 execute polycmu --remote --file=schema.sql",
-    "test": "node test/smoke.mjs"
+    "db:remote": "wrangler d1 execute polycmu --remote --file=schema.sql"
   },
   "devDependencies": {
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2",
     "wrangler": "^4.176.0"
   }
 }

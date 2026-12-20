@@ -45,15 +45,18 @@ Carnegie Mellon University.
 
 | Part | File |
 | --- | --- |
-| API and market maker (Cloudflare Worker) | `src/worker.js` |
-| Front end, one page of plain JavaScript | `public/index.html` |
-| Fallback link-preview picture, drawn without an image library | `src/card.js` |
+| API and market maker (Cloudflare Worker) | `src/worker.ts` |
+| The page: markup and styles | `public/index.html` |
+| The page's script | `web/app.ts` |
+| Fallback link-preview picture, drawn without an image library | `src/card.ts` |
 | Database schema (Cloudflare D1, SQLite) | `schema.sql` |
 | Changes for a database made by an older version | `migrations/` |
 | Deploy config | `wrangler.toml` |
 | Public logo for the sign-in screen | `logo/` |
 
-There is no build step and no framework. The only dependency is Wrangler.
+It is all TypeScript, with no framework. Wrangler runs the Worker's TypeScript directly; the page's
+script is bundled into `public/app.js` by esbuild, which Wrangler does for you before `dev` and
+`deploy`. The only tools are Wrangler, esbuild and the TypeScript compiler (for checking types).
 
 Every write that moves credits runs as one D1 batch, so it applies fully or not
 at all. Each batch first checks that the market has not changed since it was
@@ -69,7 +72,8 @@ npm run db:local
 npm run dev
 ```
 
-Then `npm test` runs the whole thing end to end on a throwaway database.
+Then `npm test` runs the whole thing end to end on a throwaway database, and
+`npm run typecheck` checks the types.
 
 `.dev.vars` sets `DEV_EMAIL`, which stands in for the Cloudflare Access sign-in
 on your machine. To act as someone else in a test, send an `X-Dev-Email`
@@ -80,7 +84,7 @@ header (`anon` for a signed-out visitor). Never set `DEV_EMAIL` on a deployed Wo
 1. Create a D1 database with `npx wrangler d1 create <name>` and put its id and
    name in `wrangler.toml` (and in the `db:` scripts in `package.json`).
 2. Set `routes` in `wrangler.toml` to your own hostname, and remove the
-   redirect for the old hostname at the bottom of `src/worker.js`.
+   redirect for the old hostname at the bottom of `src/worker.ts`.
 3. Run `npm run db:remote`, then `npm run deploy`.
 4. In Cloudflare Zero Trust, create a self-hosted Access application for that
    hostname with the path `login` (only that page is gated) and a policy that allows the email endings you want, and turn on

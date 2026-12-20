@@ -1,11 +1,16 @@
 name = "polycmu"
-main = "src/worker.js"
+main = "src/worker.ts"
 compatibility_date = "2026-11-01"
 workers_dev = false
 routes = [
   { pattern = "cauldet.adam.cm", custom_domain = true },
   { pattern = "polycmu.adam.cm", custom_domain = true },  # old address; the Worker redirects it
 ]
+
+# The page's script is TypeScript; this turns it into public/app.js before `wrangler dev` and `wrangler deploy`.
+[build]
+command = "npm run build"
+watch_dir = "web"
 
 [assets]
 directory = "./public"

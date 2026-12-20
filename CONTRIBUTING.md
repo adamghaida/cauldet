@@ -1,13 +1,13 @@
 # Contributing to Cauldet
 
 Thanks for wanting to help. Cauldet is a small student project, and it is kept
-deliberately simple: one Worker file, one page of plain JavaScript, no build
-step, no framework. Contributions that keep it that way are the easiest to
+deliberately simple: one Worker file and one page script, both TypeScript, with
+no framework. Contributions that keep it that way are the easiest to
 accept.
 
 ## Run it on your machine
 
-You need Node 20 or newer. You do not need a Cloudflare account.
+You need Node 22.18 or newer (it runs the TypeScript test directly). You do not need a Cloudflare account.
 
 ```bash
 npm install
@@ -30,13 +30,14 @@ them up; everything else works.
 ## Before you open a pull request
 
 ```bash
+npm run typecheck
 npm test
 ```
 
-This starts the Worker on a throwaway local database and drives the real API:
-accounts, trading, the price limits, groups, resolution. The same test runs on
-every pull request. If you change behaviour, add or update a check in
-`test/smoke.mjs`.
+`typecheck` runs the TypeScript compiler over the Worker (`src/`), the page's
+script (`web/`) and the test. `test` starts the Worker on a throwaway local database and drives the real API:
+accounts, trading, the price limits, groups, resolution. Both run on every pull request. If you change behaviour, add or update a check
+in `test/smoke.ts`.
 
 ## What makes a pull request easy to merge
 
@@ -50,7 +51,7 @@ every pull request. If you change behaviour, add or update a check in
 - **Don't change the deployment settings** in `wrangler.toml` (routes, database
   id, Access values, sender address). They belong to the live site.
 - **Match the code around you**: small functions, comments that say why, no
-  `innerHTML` in the page.
+  `innerHTML` in the page, and no `any` unless a comment says why.
 
 ## Rules that are not up for change
 

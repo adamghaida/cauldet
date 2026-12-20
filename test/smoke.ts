@@ -183,6 +183,69 @@ async function run(): Promise<void> {
   check("private book export denied", privateCsv.status === 404, privateCsv.status);
   const memberCsv = await fetch(BASE + `/api/markets/${pm}/orderbook.csv`, {headers: {"X-Dev-Email": "cy@andrew.cmu.edu"}});
   check("member can export the private book", memberCsv.status === 200, memberCsv.status);
+  // --- group membership policies are enforced by the API
+  r = await call("bob", "/groups", {mode: "public", name: "Public group", description: ""});
+  const publicGroup = "/groups/" + r.data.id;
+  check("public group open join", (await call("cy", publicGroup + "/join", {})).status === 200);
+  r = await call("bob", "/groups", {mode: "private", name: "Approval group", description: "Restricted description"});
+  const approvalId = r.data.id, approvalGroup = "/groups/" + approvalId;
+  const cyId = (await call("cy", "/me")).data.user.id;
+  r = await call("cy", approvalGroup);
+  check("approval landing exposes no group content", r.status === 200 && r.data.restricted.mode === "private" && !r.data.group, r);
+  r = await call("cy", approvalGroup + "/join", {});
+  check("approval request is pending", r.data.pending === true, r);
+  r = await call("cy", approvalGroup + "/members/" + cyId, {action: "approve"});
+  check("requester cannot approve themselves", r.status === 404, r);
+  r = await call("bob", approvalGroup + "/members/" + cyId, {action: "reject"});
+  check("owner can reject request", r.status === 200 &&
+    (await call("cy", approvalGroup)).data.restricted.pending === false, r);
+  await call("cy", approvalGroup + "/join", {});
+  r = await call("bob", approvalGroup + "/members/" + cyId, {action: "approve"});
+  check("owner can approve request", r.status === 200 && (await call("cy", approvalGroup)).data.group.is_member, r);
+  r = await call("bob", "/markets", {question: "Keep this private?", description: "", closes_at: closes, group_id: approvalId});
+  const protectedMarket = "/markets/" + r.data.id;
+  const boardBefore = (await call(null, "/leaderboard")).data.leaderboard;
+  await call("cy", protectedMarket + "/trade", {side: "yes", action: "buy", amount: 20});
+  r = await call(null, "/leaderboard");
+  const cyRank = (rows: {name: string; balance: number; net_worth: number}[]) => rows.find(row => row.name === "Cy")!;
+  check("public ranking excludes restricted trading", near(cyRank(r.data.leaderboard).balance, cyRank(boardBefore).balance)
+    && near(cyRank(r.data.leaderboard).net_worth, cyRank(boardBefore).net_worth), r);
+  await call("bob", approvalGroup + "/members/" + cyId, {action: "remove"});
+  r = await call("cy", protectedMarket);
+  check("removed member cannot access protected market", r.status === 404, r);
+  r = await call("cy", "/portfolio");
+  check("former member keeps holdings without protected metadata", !JSON.stringify(r.data).includes("Keep this private?")
+    && r.data.positions.some((p: {question: string}) => p.question === "Restricted market"), r);
+
+  r = await call("cy", `/groups/${gid}/invite`, {active: true});
+  check("members cannot grant access", r.status === 403, r);
+  r = await call("cy", `/groups/${gid}`);
+  check("invitation secret is owner-only", !r.data.group.invite_code, r);
+  await call("bob", `/groups/${gid}/invite`, {active: false});
+  r = await call("ada", `/invites/${code}/join`, {});
+  check("revoked invite rejected", r.status === 404, r);
+  await call("bob", `/groups/${gid}/invite`, {active: true});
+  const replacement = (await call("bob", `/groups/${gid}`)).data.group.invite_code;
+  r = await call(null, `/invites/${replacement}`);
+  check("private invite preview protects group content", r.status === 200 && r.data.group.name === null, r);
+  check("replacement invite accepted", replacement !== code && (await call("ada", `/invites/${replacement}/join`, {})).status === 200);
+
+  const passcode = "correct example passphrase";
+  r = await call("bob", "/groups", {mode: "passcode", name: "Passphrase group", description: "", passcode});
+  check("protected group created without returning passphrase", r.status === 200 && !JSON.stringify(r.data).includes(passcode), r);
+  const protectedGroup = "/groups/" + r.data.id;
+  for (let i = 0; i < 5; i++) {
+    r = await call("cy", protectedGroup + "/join", {passcode: "incorrect sample passphrase"});
+    check("incorrect passphrase denied", r.status === 403, r);
+  }
+  check("passphrase attempts are limited", (await call("cy", protectedGroup + "/join", {passcode})).status === 429);
+  const rotated = "rotated example passphrase";
+  await call("bob", protectedGroup + "/settings", {mode: "passcode", passcode: rotated});
+  check("old passphrase rejected after rotation", (await call("ada", protectedGroup + "/join", {passcode})).status === 403);
+  check("rotated passphrase works", (await call("ada", protectedGroup + "/join", {passcode: rotated})).status === 200);
+  await call("bob", protectedGroup + "/settings", {mode: "public"});
+  check("owner can remove passphrase by switching to open membership", (await call("cy", protectedGroup + "/join", {})).status === 200);
+
   // --- pages
   let page = await fetch(BASE + "/m/1").then(x => x.text());
   check("market page carries its own preview title", page.includes('property="og:title" content="Rain tomorrow?"'), page.slice(0, 600));

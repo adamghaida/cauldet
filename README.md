@@ -136,3 +136,21 @@ an automated market maker, so there are no resting orders and the CSV contains
 the column headers only. The response supplies the snapshot time in
 `X-Snapshot-Timestamp`. User-supplied text and participant data never enter the
 CSV. The same visibility checks apply to downloads and market details.
+
+## Group access
+
+Owners choose public membership, private membership by approval, invite-only
+membership, or membership by shared passphrase. Restricted groups are absent
+from discovery. Known approval and passphrase links reveal only the join
+method to signed-in nonmembers. Owners can rotate or revoke a group invitation
+and remove members. Changing modes disables existing links and removes a stored
+passphrase when switching away from that mode. Legacy private groups keep
+their membership and existing invitation link and become invite-only.
+
+Use a strong shared passphrase of at least 16 characters. Workers stores
+a salted PBKDF2 verifier and limits each account to five attempts per group
+per 15-minute window. Group links are bearer credentials. Restricted market
+details, activity, link previews and exports are members-only. Public rankings
+exclude the value and cash effects of restricted markets. A former member
+keeps access to their own financial information with restricted market and
+outcome labels removed.

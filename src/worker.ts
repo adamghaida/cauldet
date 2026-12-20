@@ -33,9 +33,11 @@ interface MarketRow {
 }
 
 /** What GROUP_SELECT returns. */
+type GroupMode = "public" | "private" | "invite" | "passcode";
 interface GroupRow {
   id: number; name: string; description: string; is_private: number; owner_id: number; invite_code: string;
   owner: string; members: number; markets: number; is_member: number;
+  mode: GroupMode; invite_active: number; passcode_hash: string | null; access_version: number;
 }
 
 interface Ranked { id: number; name: string; balance: number; net_worth: number; }
@@ -213,8 +215,11 @@ const VISIBLE = `(m.group_id IS NULL OR g.is_private = 0 OR EXISTS
 const uidOf = (ctx: Ctx): number => ctx.user ? ctx.user.id : -1;
 
 // A market the person can't see looks the same as one that doesn't exist.
+const visibleMarket = (db: D1Database, id: number, uid: number) =>
+  db.prepare(MARKET_SELECT + " WHERE m.id = ? AND " + VISIBLE).bind(id, uid);
+
 async function getMarket(db: D1Database, id: number, uid: number): Promise<MarketRow> {
-  const m = await db.prepare(MARKET_SELECT + " WHERE m.id = ? AND " + VISIBLE).bind(id, uid).first<MarketRow>();
+  const m = await visibleMarket(db, id, uid).first<MarketRow>();
   if (!m) throw new ApiError(404, "No such market.");
   return m;
 }
@@ -234,9 +239,11 @@ function numberField(data: Body, key: string, label: string): number {
 }
 
 // Fails the surrounding batch unless the market is still open at the version we read.
-const guard = (db: D1Database, id: number, version: number): D1PreparedStatement => db.prepare(
-  `INSERT INTO guard (ok) SELECT NULL WHERE NOT EXISTS
-     (SELECT 1 FROM markets WHERE id = ? AND version = ? AND status = 'open')`).bind(id, version);
+const guard = (db: D1Database, id: number, version: number, uid: number, deadline: number | null = null): D1PreparedStatement =>
+  db.prepare(`INSERT INTO guard (ok) SELECT NULL WHERE NOT EXISTS
+    (SELECT 1 FROM markets m LEFT JOIN groups g ON g.id = m.group_id
+     WHERE m.id = ? AND m.version = ? AND m.status = 'open' AND (? IS NULL OR m.closes_at > ?) AND ${VISIBLE})`)
+    .bind(id, version, deadline, deadline, uid);
 
 // Runs `attempt` again if another write changed the market in between.
 async function withRetry<T>(attempt: () => Promise<T>): Promise<T> {
@@ -285,15 +292,18 @@ async function listMarkets(ctx: Ctx) {
 }
 
 async function marketDetail(ctx: Ctx, id: number) {
-  const m = await getMarket(ctx.db, id, uidOf(ctx));
-  const [hist, recent, pos] = await ctx.db.batch<Record<string, unknown>>([
-    ctx.db.prepare(`SELECT ts, p, prices_json FROM (SELECT id, ts, p_yes_after AS p, prices_after_json AS prices_json FROM trades WHERE market_id = ?
-                    ORDER BY id DESC LIMIT 1000) ORDER BY id`).bind(id), // the chart shows the latest 1,000 trades
-    ctx.db.prepare(`SELECT CASE WHEN t.anonymous = 1 THEN NULL ELSE u.name END AS name,
-                    t.anonymous, t.side, t.shares, t.credits, t.ts FROM trades t
-                    JOIN users u ON u.id = t.user_id WHERE t.market_id = ? ORDER BY t.id DESC LIMIT 20`).bind(id),
-    positionsFor(ctx.db, m, uidOf(ctx)),
+  const uid = uidOf(ctx), db = ctx.db;
+  const [record, hist, recent, pos] = await db.batch<MarketRow & Record<string, unknown>>([
+    visibleMarket(db, id, uid),
+    db.prepare(`SELECT ts, p, prices_json FROM (SELECT id, ts, p_yes_after AS p, prices_after_json AS prices_json FROM trades WHERE market_id = ?
+               ORDER BY id DESC LIMIT 1000) ORDER BY id`).bind(id),
+    db.prepare(`SELECT CASE WHEN t.anonymous = 1 THEN NULL ELSE u.name END AS name,
+               t.anonymous, t.side, t.shares, t.credits, t.ts FROM trades t
+               JOIN users u ON u.id = t.user_id WHERE t.market_id = ? ORDER BY t.id DESC LIMIT 20`).bind(id),
+    db.prepare(`SELECT outcome_id, shares FROM (${POSITION_SELECT}) WHERE market_id = ? AND user_id = ?`).bind(id, uid),
   ]);
+  const m = record!.results[0];
+  if (!m) throw new ApiError(404, "No such market.");
   const market = marketJson(m);
   const held = Object.fromEntries(pos!.results.map(row => [String(row.outcome_id), Number(row.shares)]));
   return {
@@ -354,8 +364,11 @@ async function createMarket(ctx: Ctx, data: Body) {
     if (!member) throw new ApiError(403, "Join that group before adding a market to it.");
   }
   const res = await ctx.db.prepare(
-    "INSERT INTO markets (question, description, creator_id, b, closes_at, created, group_id, outcomes_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    `INSERT INTO markets (question, description, creator_id, b, closes_at, created, group_id, outcomes_json)
+      SELECT ?, ?, ?3, ?, ?, ?, ?7, ? WHERE ?7 IS NULL OR EXISTS
+        (SELECT 1 FROM group_members WHERE group_id = ?7 AND user_id = ?3)`)
     .bind(question, description, user.id, LIQUIDITY, closesAt, now(), groupId, choices ? JSON.stringify(choices) : null).run();
+  if (!res.meta.changes) throw new ApiError(403, "Join that group before adding a market to it.");
   ctx.later(notifyNewMarket(ctx.env, ctx.db, res.meta.last_row_id));
   if (!ctx.env.DEV_EMAIL) ctx.later(prepareCard(ctx.env, res.meta.last_row_id)); // not in local development: it starts a browser
   return {id: res.meta.last_row_id};
@@ -415,7 +428,7 @@ async function trade(ctx: Ctx, id: number, data: Body) {
         .bind(outcomes[0]!.quantity, outcomes[1]!.quantity, id),
     ];
     const [, balanceWrite] = await db.batch<{balance: number}>([
-      guard(db, id, m.version),
+      guard(db, id, m.version, uid, now()),
       db.prepare("UPDATE users SET balance = balance - ? WHERE id = ? RETURNING balance").bind(credits, uid),
       ...positionWrites,
       db.prepare(`INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts, anonymous, prices_after_json)
@@ -449,7 +462,7 @@ async function resolve(ctx: Ctx, id: number, data: Body) {
         WHERE id IN (SELECT user_id FROM positions WHERE market_id = ?1)`).bind(id);
     // Each winning share pays 1 credit; losing shares pay nothing.
     await db.batch([
-      guard(db, id, m.version),
+      guard(db, id, m.version, user.id),
       payout,
       db.prepare("UPDATE markets SET status = 'resolved', outcome = ?, resolved_at = ?, version = version + 1 WHERE id = ?")
         .bind(outcome, now(), id),
@@ -477,17 +490,34 @@ function valuePosition(row: Held) {
 }
 
 async function portfolio(ctx: Ctx) {
-  const {results} = await ctx.db.prepare(`SELECT p.*, m.id, m.question, m.status, m.outcome, m.b, m.q_yes, m.q_no, m.outcomes_json
-    FROM (${POSITION_SELECT}) p JOIN markets m ON m.id = p.market_id
-    WHERE p.user_id = ? ORDER BY m.status, m.id DESC, p.outcome_id`).bind(account(ctx).id).all<Held>();
-  return {positions: results.map(valuePosition)};
+  const uid = account(ctx).id;
+  const {results} = await ctx.db.prepare(`SELECT p.*, m.id, m.question, m.status, m.outcome, m.b, m.q_yes, m.q_no, m.outcomes_json,
+      ${VISIBLE} AS visible
+    FROM (${POSITION_SELECT}) p JOIN markets m ON m.id = p.market_id LEFT JOIN groups g ON g.id = m.group_id
+    WHERE p.user_id = ? ORDER BY m.status, m.id DESC, p.outcome_id`).bind(uid, uid).all<Held & {visible: number}>();
+  return {positions: results.map(row => {
+    const position = valuePosition(row);
+    return row.visible ? position : {...position, market_id: null, question: "Restricted market",
+      outcome_name: "Restricted outcome", outcome_id: "", outcome: null};
+  })};
 }
 
 async function ranking(db: D1Database, includeAnonymous = false): Promise<Ranked[]> {
   const [pos, users] = await db.batch<Held & Ranked>([
     db.prepare(`SELECT p.*, m.id, m.status, m.b, m.q_yes, m.q_no, m.outcomes_json
-       FROM (${POSITION_SELECT}) p JOIN markets m ON m.id = p.market_id WHERE m.status = 'open'`),
-    db.prepare("SELECT id, name, balance FROM users WHERE anonymous_mode = 0 OR ?").bind(Number(includeAnonymous)),
+       FROM (${POSITION_SELECT}) p JOIN markets m ON m.id = p.market_id LEFT JOIN groups g ON g.id = m.group_id
+       WHERE m.status = 'open' AND (? OR m.group_id IS NULL OR g.is_private = 0)`).bind(Number(includeAnonymous)),
+    includeAnonymous ? db.prepare("SELECT id, name, balance FROM users") : db.prepare(`
+      WITH private_cost AS (
+        SELECT t.user_id, SUM(t.credits) AS credits FROM trades t JOIN markets m ON m.id = t.market_id
+        JOIN groups g ON g.id = m.group_id WHERE g.is_private = 1 GROUP BY t.user_id
+      ), private_payout AS (
+        SELECT p.user_id, SUM(p.shares) AS paid FROM (${POSITION_SELECT}) p JOIN markets m ON m.id = p.market_id
+        JOIN groups g ON g.id = m.group_id WHERE g.is_private = 1 AND m.status = 'resolved' AND m.outcome = p.outcome_id GROUP BY p.user_id
+      )
+      SELECT u.id, u.name, u.balance + COALESCE(c.credits, 0) - COALESCE(w.paid, 0) AS balance
+      FROM users u LEFT JOIN private_cost c ON c.user_id = u.id LEFT JOIN private_payout w ON w.user_id = u.id
+      WHERE u.anonymous_mode = 0`),
   ]);
   const holdings = new Map<number, number>();
   for (const row of pos!.results) holdings.set(row.user_id, (holdings.get(row.user_id) ?? 0) + valuePosition(row).value);
@@ -657,29 +687,56 @@ async function adminUsers(ctx: Ctx) {
 // ---- groups -------------------------------------------------------------------
 
 const GROUP_SELECT = `
-SELECT g.id, g.name, g.description, g.is_private, g.owner_id, g.invite_code, u.name AS owner,
+SELECT g.*, u.name AS owner,
        (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id = g.id) AS members,
        (SELECT COUNT(*) FROM markets m WHERE m.group_id = g.id) AS markets,
        EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ?) AS is_member
 FROM groups g JOIN users u ON u.id = g.owner_id`;
 
-// The invite code goes only to members: it is what lets someone into a private group.
 const groupJson = (g: GroupRow, uid: number) => ({
   id: g.id, name: g.name, description: g.description, is_private: !!g.is_private, owner: g.owner,
-  members: g.members, markets: g.markets, is_member: !!g.is_member, is_owner: g.owner_id === uid,
-  invite_code: g.is_member ? g.invite_code : undefined,
+  members: g.members, markets: g.markets, is_member: !!g.is_member, is_owner: g.owner_id === uid, mode: g.mode,
+  invite_code: g.owner_id === uid && g.invite_active ? g.invite_code : undefined,
 });
 
-function inviteCode(): string {
-  const letters = "abcdefghjkmnpqrstuvwxyz"; // letters only, so a code never looks like an id
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), n => letters[n % letters.length]).join("");
+const randomHex = (bytes: number): string =>
+  Array.from(crypto.getRandomValues(new Uint8Array(bytes)), octet => octet.toString(16).padStart(2, "0")).join("");
+const inviteCode = () => "t" + randomHex(24);
+
+async function hashPasscode(passcode: string, salt = randomHex(16)): Promise<string> {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", encoder.encode(passcode), "PBKDF2", false, ["deriveBits"]);
+  // Keep the work factor within Workers' Web Crypto limit and require a long passphrase.
+  const result = await crypto.subtle.deriveBits({
+    name: "PBKDF2", hash: "SHA-256", iterations: 100_000, salt: encoder.encode(salt),
+  }, key, 256);
+  return salt + ":" + btoa(String.fromCharCode(...new Uint8Array(result)));
 }
 
-// A private group looks the same to outsiders as one that doesn't exist.
+function sameHash(a: string, b: string): boolean {
+  const encoder = new TextEncoder();
+  return a.length === b.length && crypto.subtle.timingSafeEqual(encoder.encode(a), encoder.encode(b));
+}
+
+const groupRecord = (ctx: Ctx, id: number) => ctx.db.prepare(GROUP_SELECT + " WHERE g.id = ?").bind(uidOf(ctx), id);
+
 async function getGroup(ctx: Ctx, id: number): Promise<GroupRow> {
-  const g = await ctx.db.prepare(GROUP_SELECT + " WHERE g.id = ?").bind(uidOf(ctx), id).first<GroupRow>();
+  const g = await groupRecord(ctx, id).first<GroupRow>();
   if (!g || (g.is_private && !g.is_member)) throw new ApiError(404, "No such group.");
   return g;
+}
+
+async function ownedGroup(ctx: Ctx, id: number): Promise<GroupRow> {
+  const g = await getGroup(ctx, id);
+  if (g.owner_id !== account(ctx).id) throw new ApiError(403, "Only the group owner can manage access.");
+  return g;
+}
+
+function groupMode(value: unknown): GroupMode {
+  if (value !== "public" && value !== "private" && value !== "invite" && value !== "passcode") {
+    throw new ApiError(400, "Choose a group access mode.");
+  }
+  return value;
 }
 
 async function listGroups(ctx: Ctx) {
@@ -693,58 +750,136 @@ async function listGroups(ctx: Ctx) {
 async function createGroup(ctx: Ctx, data: Body) {
   const name = textField(data, "name", 2, 60, "Group name");
   const description = textField(data, "description", 0, 500, "Description");
-  const isPrivate = data.is_private === true ? 1 : 0;
+  const mode = groupMode(data.mode ?? (data.is_private === true ? "invite" : "public"));
+  const hash = mode === "passcode" ? await hashPasscode(textField(data, "passcode", 16, 128, "Passphrase")) : null;
   const code = inviteCode(), uid = account(ctx).id;
-  // One batch: the group and its owner's membership appear together or not at all.
-  await ctx.db.batch([
-    ctx.db.prepare("INSERT INTO groups (name, description, owner_id, is_private, invite_code, created) VALUES (?, ?, ?, ?, ?, ?)")
-      .bind(name, description, uid, isPrivate, code, now()),
+  const [created] = await ctx.db.batch([
+    ctx.db.prepare(`INSERT INTO groups (name, description, owner_id, is_private, invite_code, created, mode, invite_active, passcode_hash)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(name, description, uid, Number(mode !== "public"), code, now(),
+        mode, Number(mode === "invite"), hash),
     ctx.db.prepare("INSERT INTO group_members (group_id, user_id, joined) SELECT id, ?, ? FROM groups WHERE invite_code = ?")
       .bind(uid, now(), code),
   ]);
-  const id = await ctx.db.prepare("SELECT id FROM groups WHERE invite_code = ?").bind(code).first<number>("id");
-  if (id == null) throw new Error("The new group wasn't saved.");
-  return {id};
+  return {id: created!.meta.last_row_id};
 }
 
 async function groupDetail(ctx: Ctx, id: number) {
-  const g = await getGroup(ctx, id), uid = uidOf(ctx);
-  const [mk, mem] = await ctx.db.batch<MarketRow & {user_id: number}>([
-    ctx.db.prepare(MARKET_SELECT + " WHERE m.group_id = ? ORDER BY m.status = 'open' DESC, m.created DESC").bind(id),
-    ctx.db.prepare("SELECT user_id FROM group_members WHERE group_id = ?").bind(id),
+  const uid = uidOf(ctx);
+  const [group, markets, members, requests] = await ctx.db.batch<MarketRow & GroupRow & {user_id: number; name: string}>([
+    groupRecord(ctx, id),
+    ctx.db.prepare(MARKET_SELECT + " WHERE m.group_id = ? AND " + VISIBLE +
+      " ORDER BY m.status = 'open' DESC, m.created DESC").bind(id, uid),
+    ctx.db.prepare(`SELECT u.id AS user_id, u.name FROM group_members gm JOIN users u ON u.id = gm.user_id
+      WHERE gm.group_id = ? ORDER BY u.name`).bind(id),
+    ctx.db.prepare(`SELECT u.id AS user_id, u.name FROM group_requests r JOIN users u ON u.id = r.user_id
+      WHERE r.group_id = ? ORDER BY r.requested`).bind(id),
   ]);
-  const ids = new Set(mem!.results.map(r => r.user_id));
+  const g = group!.results[0];
+  if (!g) throw new ApiError(404, "No such group.");
+  if (g.is_private && !g.is_member) {
+    if (!ctx.user || (g.mode !== "private" && g.mode !== "passcode")) throw new ApiError(404, "No such group.");
+    return {restricted: {mode: g.mode, pending: requests!.results.some(r => r.user_id === uid)}};
+  }
+  const ids = new Set(members!.results.map(r => r.user_id));
   return {
     group: groupJson(g, uid),
-    markets: mk!.results.map(marketJson),
+    markets: markets!.results.map(marketJson),
     leaderboard: (await ranking(ctx.db)).filter(r => ids.has(r.id)),
     start_balance: START_BALANCE,
+    members: g.owner_id === uid ? members!.results : undefined,
+    requests: g.owner_id === uid && g.mode === "private" ? requests!.results : undefined,
   };
 }
 
-const addMember = (ctx: Ctx, groupId: number) => ctx.db.prepare(
-  "INSERT OR IGNORE INTO group_members (group_id, user_id, joined) VALUES (?, ?, ?)").bind(groupId, account(ctx).id, now()).run();
-
-// Public groups: anyone with an account can join. Private groups need the invite link.
-async function joinGroup(ctx: Ctx, id: number) {
-  const g = await getGroup(ctx, id);
-  if (g.is_private && !g.is_member) throw new ApiError(403, "This group is invite-only.");
-  await addMember(ctx, id);
+async function joinGroup(ctx: Ctx, id: number, data: Body) {
+  const uid = account(ctx).id, db = ctx.db;
+  const g = await groupRecord(ctx, id).first<GroupRow>();
+  if (!g || (!g.is_member && g.mode === "invite")) throw new ApiError(404, "No such group.");
+  if (g.is_member) return {id};
+  if (g.mode === "private") {
+    const saved = await db.prepare(`INSERT INTO group_requests (group_id, user_id, requested)
+      SELECT id, ?, ? FROM groups WHERE id = ? AND mode = 'private'
+      ON CONFLICT(group_id, user_id) DO UPDATE SET requested = group_requests.requested`).bind(uid, now(), id).run();
+    if (!saved.meta.changes) throw new ApiError(409, "Group access changed. Try again.");
+    return {id, pending: true};
+  }
+  if (g.mode === "passcode") {
+    const passcode = textField(data, "passcode", 16, 128, "Passphrase");
+    const window = Math.floor(now() / 900);
+    const attempt = await db.prepare(`INSERT INTO group_passcode_attempts (group_id, user_id, window, attempts)
+      VALUES (?, ?, ?, 1) ON CONFLICT(group_id, user_id) DO UPDATE SET
+        attempts = CASE WHEN window = excluded.window THEN attempts + 1 ELSE 1 END,
+        window = excluded.window WHERE window <> excluded.window OR attempts < 5 RETURNING attempts`)
+      .bind(id, uid, window).first();
+    if (!attempt) throw new ApiError(429, "Too many attempts. Try again after the current 15-minute window.");
+    const saved = g.passcode_hash;
+    if (!saved || !sameHash(await hashPasscode(passcode, saved.split(":")[0]), saved)) throw new ApiError(403, "Incorrect passphrase.");
+  }
+  const joined = await db.prepare(`INSERT INTO group_members (group_id, user_id, joined)
+    SELECT id, ?, ? FROM groups WHERE id = ? AND access_version = ?
+    ON CONFLICT(group_id, user_id) DO UPDATE SET joined = group_members.joined`).bind(uid, now(), id, g.access_version).run();
+  if (!joined.meta.changes) throw new ApiError(409, "Group access changed. Try again.");
   return {id};
+}
+
+async function settingsGroup(ctx: Ctx, id: number, data: Body) {
+  const g = await ownedGroup(ctx, id);
+  const mode = groupMode(data.mode);
+  const hash = mode === "passcode" ? data.passcode === undefined && g.passcode_hash
+    ? g.passcode_hash : await hashPasscode(textField(data, "passcode", 16, 128, "Passphrase")) : null;
+  const {db} = ctx;
+  const [updated] = await db.batch([
+    db.prepare(`UPDATE groups SET mode = ?, is_private = ?, passcode_hash = ?, access_version = access_version + 1,
+      invite_active = CASE WHEN mode = ? THEN invite_active ELSE 0 END WHERE id = ? AND access_version = ?`)
+      .bind(mode, Number(mode !== "public"), hash, mode, id, g.access_version),
+    db.prepare("DELETE FROM group_requests WHERE group_id = ? AND EXISTS (SELECT 1 FROM groups WHERE id = ? AND mode <> 'private')").bind(id, id),
+  ]);
+  if (!updated!.meta.changes) throw new ApiError(409, "Group access changed. Try again.");
+  return {ok: true};
+}
+
+async function setInvite(ctx: Ctx, id: number, data: Body) {
+  await ownedGroup(ctx, id);
+  if (typeof data.active !== "boolean") throw new ApiError(400, "Bad invitation setting.");
+  const changed = await ctx.db.prepare(`UPDATE groups SET invite_code = ?, invite_active = ?, access_version = access_version + 1
+    WHERE id = ? AND mode IN ('public', 'invite')`).bind(inviteCode(), Number(data.active), id).run();
+  if (!changed.meta.changes) throw new ApiError(409, "Use invite-only or public access to issue an invitation.");
+  return {ok: true};
+}
+
+async function manageMember(ctx: Ctx, id: number, memberId: number, data: Body) {
+  const g = await ownedGroup(ctx, id);
+  if (memberId === g.owner_id) throw new ApiError(400, "The owner must remain a member.");
+  const db = ctx.db;
+  if (data.action === "remove") {
+    await db.prepare("DELETE FROM group_members WHERE group_id = ? AND user_id = ?").bind(id, memberId).run();
+  } else if (data.action === "approve" || data.action === "reject") {
+    await db.batch([
+      db.prepare(`INSERT OR IGNORE INTO group_members (group_id, user_id, joined)
+        SELECT r.group_id, r.user_id, ? FROM group_requests r JOIN groups g ON g.id = r.group_id
+        WHERE r.group_id = ? AND r.user_id = ? AND g.mode = 'private' AND ? = 'approve'`)
+        .bind(now(), id, memberId, data.action),
+      db.prepare("DELETE FROM group_requests WHERE group_id = ? AND user_id = ?").bind(id, memberId),
+    ]);
+  } else throw new ApiError(400, "Bad membership action.");
+  return {ok: true};
 }
 
 async function invitePreview(ctx: Ctx, code: string) {
-  const g = await ctx.db.prepare(GROUP_SELECT + " WHERE g.invite_code = ?").bind(uidOf(ctx), code).first<GroupRow>();
+  const g = await ctx.db.prepare(GROUP_SELECT + " WHERE g.invite_code = ? AND g.invite_active = 1 AND g.mode IN ('public', 'invite')")
+    .bind(uidOf(ctx), code).first<GroupRow>();
   if (!g) throw new ApiError(404, "That invite link doesn't work.");
-  return {group: {id: g.id, name: g.name, description: g.description, owner: g.owner,
-                  members: g.members, is_private: !!g.is_private, is_member: !!g.is_member}};
+  return {group: {id: g.id, name: g.is_private && !g.is_member ? null : g.name,
+    is_private: !!g.is_private, is_member: !!g.is_member}};
 }
 
 async function acceptInvite(ctx: Ctx, code: string) {
-  const id = await ctx.db.prepare("SELECT id FROM groups WHERE invite_code = ?").bind(code).first<number>("id");
-  if (id == null) throw new ApiError(404, "That invite link doesn't work.");
-  await addMember(ctx, id);
-  return {id};
+  const joined = await ctx.db.prepare(`INSERT INTO group_members (group_id, user_id, joined)
+    SELECT id, ?, ? FROM groups WHERE invite_code = ? AND invite_active = 1 AND mode IN ('public', 'invite')
+    ON CONFLICT(group_id, user_id) DO UPDATE SET joined = group_members.joined RETURNING group_id`)
+    .bind(account(ctx).id, now(), code).first<{group_id: number}>();
+  if (!joined) throw new ApiError(404, "That invite link doesn't work.");
+  return {id: joined.group_id};
 }
 
 async function leaveGroup(ctx: Ctx, id: number) {
@@ -781,8 +916,11 @@ const ROUTES: Route[] = [ // method, path pattern, handler, who
   ["GET", /^\/api\/groups\/(\d+)$/, groupDetail, PUBLIC],
   ["POST", /^\/api\/groups\/(\d+)\/join$/, joinGroup, ACCOUNT],
   ["POST", /^\/api\/groups\/(\d+)\/leave$/, leaveGroup, ACCOUNT],
-  ["GET", /^\/api\/invites\/([a-z]{16})$/, invitePreview, PUBLIC],
-  ["POST", /^\/api\/invites\/([a-z]{16})\/join$/, acceptInvite, ACCOUNT],
+  ["POST", /^\/api\/groups\/(\d+)\/settings$/, settingsGroup, ACCOUNT],
+  ["POST", /^\/api\/groups\/(\d+)\/invite$/, setInvite, ACCOUNT],
+  ["POST", /^\/api\/groups\/(\d+)\/members\/(\d+)$/, manageMember, ACCOUNT],
+  ["GET", /^\/api\/invites\/(t[a-f0-9]{48}|[a-z]{16})$/, invitePreview, PUBLIC],
+  ["POST", /^\/api\/invites\/(t[a-f0-9]{48}|[a-z]{16})\/join$/, acceptInvite, ACCOUNT],
 ];
 
 async function handle(request: Request, env: Env, exec: ExecutionContext): Promise<Response> {
@@ -880,7 +1018,7 @@ async function publicMarket(db: D1Database, id: number): Promise<MarketRow | nul
 interface Preview { title: string; description: string; image?: string; }
 
 async function previewFor(env: Env, path: string): Promise<Preview | null> {
-  const m = path.match(/^\/(m|g)\/(\d{1,15})$/), inv = path.match(/^\/i\/([a-z]{16})$/);
+  const m = path.match(/^\/(m|g)\/(\d{1,15})$/), inv = path.match(/^\/i\/(t[a-f0-9]{48}|[a-z]{16})$/);
   if (m && m[1] === "m") {
     const mk = await publicMarket(env.DB, Number(m[2]));
     if (!mk) return null;
@@ -895,7 +1033,7 @@ async function previewFor(env: Env, path: string): Promise<Preview | null> {
     return g && {title: `${g.name} on Cauldet`, description: oneLine(g.description) || "A group on Cauldet, the CMU prediction market."};
   }
   if (inv) {
-    const g = await env.DB.prepare("SELECT name FROM groups WHERE invite_code = ?").bind(inv[1]).first<{name: string}>();
+    const g = await env.DB.prepare("SELECT name FROM groups WHERE invite_code = ? AND invite_active = 1 AND is_private = 0").bind(inv[1]).first<{name: string}>();
     return g && {title: `Join ${g.name} on Cauldet`, description: "You're invited to a group on Cauldet, the CMU prediction market."};
   }
   return null;

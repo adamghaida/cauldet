@@ -13,12 +13,16 @@ interface Market {
 interface PricePoint { ts: number; prices: number[]; }
 interface Trade { name: string | null; side: string; shares: number; credits: number; ts: number; }
 type Position = Record<string, number>;
-interface Holding { market_id: number; question: string; status: "open" | "resolved"; outcome_id: string;
+interface Holding { market_id: number | null; question: string; status: "open" | "resolved"; outcome_id: string;
   outcome_name: string; shares: number; price: number; value: number; }
 interface Ranked { id: number; name: string; balance: number; net_worth: number; }
+type GroupMode = "public" | "private" | "invite" | "passcode";
+const GROUP_MODES: Record<GroupMode, string> = {
+  public: "Public", private: "Private · approval required", invite: "Invite only", passcode: "Passphrase protected",
+};
 interface Group {
   id: number; name: string; description: string; is_private: boolean; owner: string; members: number; markets: number;
-  is_member: boolean; is_owner?: boolean; invite_code?: string;
+  mode: GroupMode; is_member: boolean; is_owner?: boolean; invite_code?: string;
 }
 interface Person {
   id: number; name: string; email: string; is_admin: boolean; notify: boolean; created: number;
@@ -490,7 +494,7 @@ async function portfolioView(): Promise<HTMLElement> {
       open.length ? h("table", null,
         h("tr", null, h("th", null, "Market"), h("th", null, "Holding"), h("th", {class: "num"}, "Chance"), h("th", {class: "num"}, "Value")),
         open.map(p => h("tr", null,
-          h("td", null, h("a", {href: "#/m/" + p.market_id, style: "font-weight:600"}, p.question)),
+          h("td", null, p.market_id ? h("a", {href: "#/m/" + p.market_id}, p.question) : p.question),
           h("td", null, h("span", {class: "tag " + p.outcome_id}, p.outcome_name), " " + sh(p.shares)),
           h("td", {class: "num"}, pct(p.price)), h("td", {class: "num"}, cr(p.value) + " cr"))))
       : h("div", {class: "empty"}, "No open positions. Pick a market and make a call.")));
@@ -568,7 +572,7 @@ async function groupsView(): Promise<HTMLElement> {
   const {groups} = await api<{groups: Group[]}>("/groups");
   const row = (g: Group) => h("a", {href: "#/g/" + g.id, class: "card mkt"},
     h("div", {class: "q"}, g.name),
-    h("div", {class: "row"}, g.is_member && h("span", {class: "tag yes"}, "Member"), g.is_private && h("span", {class: "tag"}, "Private")),
+    h("div", {class: "row"}, g.is_member && h("span", {class: "tag yes"}, "Member"), h("span", {class: "tag"}, GROUP_MODES[g.mode])),
     h("div", {class: "meta", style: "grid-area:m"}, g.description),
     h("div", {class: "meta"}, g.members + " member" + (g.members === 1 ? "" : "s") + " · " +
       g.markets + " market" + (g.markets === 1 ? "" : "s") + " · run by " + g.owner));
@@ -581,67 +585,120 @@ async function groupsView(): Promise<HTMLElement> {
       : h("div", {class: "card empty"}, "No groups yet. " + (user ? "Start the first one." : "Sign in with a CMU email to start one.")));
 }
 
+function accessFields(current: GroupMode, creating: boolean) {
+  const mode = h("select", null, Object.entries(GROUP_MODES).map(([value, label]) =>
+    h("option", {value, selected: value === current}, label)));
+  const passcode = h("input", {type: "password", autocomplete: "new-password", minlength: 16, maxlength: 128});
+  const passcodeField = field(creating ? "Passphrase" : "New passphrase", passcode,
+    creating ? "Use at least 16 characters. Share it only with people you want to join." : "Leave blank to keep the current passphrase.");
+  const update = () => {
+    passcodeField.hidden = passcode.disabled = mode.value !== "passcode";
+    passcode.required = !passcode.disabled && (creating || current !== "passcode");
+  };
+  mode.addEventListener("change", update);
+  update();
+  return {nodes: [field("Group access", mode), passcodeField], data: () => ({mode: mode.value, passcode: passcode.value || undefined})};
+}
+
 function newGroupView(): HTMLElement {
   if (!user) { location.replace(signInHref()); return h("div"); }
-  const name = h("input", {type: "text", maxlength: "60", placeholder: "CS 15-122 section B"});
-  const desc = h("textarea", {rows: "3", maxlength: "500", placeholder: "What this group is for."});
-  const priv = h("input", {type: "checkbox", style: "width:auto;margin:0 8px 0 0"});
-  const err = h("div", {class: "err"});
+  const name = h("input", {type: "text", required: true, minlength: 2, maxlength: 60});
+  const desc = h("textarea", {rows: 3, maxlength: 500});
+  const access = accessFields("public", true);
+  const err = h("div", {class: "err", role: "status"});
   return h("div", {class: "wide"},
     h("h1", null, "New group"),
-    h("p", {class: "sub"}, "You'll get an invite link to share. You can resolve the markets in your own group."),
     h("form", {class: "card", onsubmit: async e => {
       e.preventDefault();
       try {
-        const {id} = await api<{id: number}>("/groups", {name: name.value, description: desc.value, is_private: priv.checked});
+        const {id} = await api<{id: number}>("/groups", {name: name.value, description: desc.value, ...access.data()});
         location.hash = "#/g/" + id;
       } catch (ex) { err.textContent = messageOf(ex); }
-    }},
-      field("Group name", name), field("Description (optional)", desc),
-      h("div", {class: "field"},
-        h("label", {style: "display:flex;align-items:center;font-size:15px;color:var(--ink)"}, priv, "Private"),
-        h("div", {class: "hint"}, "Private: only people with the invite link can join, and only members see its markets. Otherwise anyone can see and join it.")),
-      h("button", {class: "primary"}, "Create group"), err));
+    }}, field("Group name", name), field("Description (optional)", desc), access.nodes,
+    h("button", {class: "primary"}, "Create group"), err));
+}
+
+type GroupAccess = {mode: "private" | "passcode"; pending: boolean};
+
+function restrictedGroupView(id: string, access: GroupAccess): HTMLElement {
+  const passphrase = h("input", {type: "password", required: true, minlength: 16, maxlength: 128, autocomplete: "off"});
+  const feedback = h("div", {class: "err", role: "status"});
+  return h("form", {class: "card narrow", onsubmit: async e => {
+    e.preventDefault();
+    try {
+      await api(`/groups/${id}/join`, access.mode === "passcode" ? {passcode: passphrase.value} : {});
+      await render();
+    } catch (error) { feedback.textContent = messageOf(error); }
+  }}, h("h1", null, "Request group access"),
+    access.mode === "passcode" && field("Passphrase", passphrase),
+    access.pending ? h("p", {role: "status"}, "Your request is pending approval.")
+      : h("button", {class: "primary"}, access.mode === "passcode" ? "Join group" : "Request membership"), feedback);
 }
 
 async function groupView(id: string): Promise<HTMLElement> {
-  const {group: g, markets, leaderboard, start_balance} = await api<{
-    group: Group; markets: Market[]; leaderboard: Ranked[]; start_balance: number}>("/groups/" + id);
-  const act = async (path: string) => { try { await api(path, {}); render(); } catch (e) { alert(messageOf(e)); } };
+  type Member = {user_id: number; name: string};
+  const data = await api<{
+    restricted?: GroupAccess; group: Group; markets: Market[]; leaderboard: Ranked[]; start_balance: number;
+    members?: Member[]; requests?: Member[];
+  }>("/groups/" + id);
+  if (data.restricted) return restrictedGroupView(id, data.restricted);
+  const {group: g, markets, leaderboard, start_balance} = data;
+  const feedback = h("div", {class: "err", role: "status"});
+  const act = async (path: string, body: unknown = {}) => {
+    try { await api(`/groups/${id}/${path}`, body); await render(); }
+    catch (e) { feedback.textContent = messageOf(e); }
+  };
   const link = g.invite_code ? location.origin + "/i/" + g.invite_code : "";
-  const copy: HTMLButtonElement = h("button", {onclick: async () => {
-    try { await navigator.clipboard.writeText(link); copy.textContent = "Copied"; } catch (e) { copy.textContent = "Copy it from the box"; }
+  const copy = h("button", {type: "button", onclick: async () => {
+    try { await navigator.clipboard.writeText(link); copy.textContent = "Copied"; }
+    catch (e) { feedback.textContent = "Select and copy the invitation link."; }
   }}, "Copy link");
+  const access = accessFields(g.mode, false);
   return h("div", null,
     h("div", {class: "head"},
-      h("div", null, h("h1", {class: "q"}, g.name),
-        h("p", {class: "sub", style: "margin:0"}, (g.is_private ? "Private group" : "Group") + " · run by " + g.owner + " · " +
-          g.members + " member" + (g.members === 1 ? "" : "s"))),
+      h("div", null, h("h1", null, g.name),
+        h("p", {class: "sub"}, GROUP_MODES[g.mode] + " · " + g.members + (g.members === 1 ? " member" : " members")
+          + (g.is_member ? " · Member" : ""))),
       g.is_member ? h("a", {href: "#/new/" + g.id, class: "btn primary"}, "New market")
-        : user ? h("button", {class: "primary", onclick: () => act(`/groups/${id}/join`)}, "Join group")
+        : user ? h("button", {class: "primary", onclick: () => act("join")}, "Join group")
         : h("a", {href: signInHref(), class: "btn primary"}, signInText() + " to join")),
-    g.description && h("p", {class: "desc", style: "margin:12px 0 24px;max-width:640px"}, g.description),
-    h("div", {class: "two", style: "margin-top:20px"},
-      h("div", null, marketList(markets, g.is_member ? "No open markets in this group yet. Create the first one." : "No open markets in this group yet.", true)),
+    g.description && h("p", {class: "desc"}, g.description), feedback,
+    h("div", {class: "two"},
+      h("div", null, marketList(markets, "No open markets in this group.", true)),
       h("div", {class: "stack"},
-        link && h("div", {class: "card"}, h("h2", null, "Invite link"),
-          h("input", {type: "text", readonly: true, value: link, onfocus: e => (e.target as HTMLInputElement).select(), "aria-label": "Invite link"}),
-          h("div", {class: "hint", style: "margin-bottom:12px"}, "Anyone with a CMU email who opens this can join."), copy),
-        h("div", {class: "card"}, h("h2", null, "Members"), rankTable(leaderboard, start_balance)),
-        g.is_member && !g.is_owner && h("div", {class: "card"},
-          h("button", {class: "link", onclick: () => { if (confirm("Leave " + g.name + "?")) act(`/groups/${id}/leave`); }}, "Leave group")))));
+        g.is_owner && h("form", {class: "card", onsubmit: e => { e.preventDefault(); return act("settings", access.data()); }},
+          h("h2", null, "Manage access"), access.nodes, h("button", {class: "primary"}, "Save group access")),
+        g.is_owner && (g.mode === "invite" || g.mode === "public") && h("section", {class: "card"},
+          h("h2", null, "Invitation"),
+          link && h("input", {type: "text", readonly: true, value: link, onfocus: e => (e.target as HTMLInputElement).select(), "aria-label": "Invite link"}),
+          h("div", {class: "seg"},
+            link && copy,
+            h("button", {onclick: () => act("invite", {active: true})}, link ? "Replace link" : "Generate link"),
+            link && h("button", {onclick: () => act("invite", {active: false})}, "Revoke link"))),
+        g.is_owner && g.mode === "private" && h("section", {class: "card"}, h("h2", null, "Membership requests"),
+          data.requests?.length ? data.requests.map(member => h("div", {class: "field"},
+            h("strong", null, member.name), h("div", {class: "seg"},
+              h("button", {onclick: () => act("members/" + member.user_id, {action: "approve"})}, "Approve"),
+              h("button", {onclick: () => act("members/" + member.user_id, {action: "reject"})}, "Reject"))))
+            : h("p", {class: "meta"}, "No pending requests.")),
+        data.members && h("section", {class: "card"}, h("h2", null, "Members"), data.members.map(member =>
+          h("div", {class: "head"}, h("span", null, member.name),
+            member.user_id !== user?.id && h("button", {onclick: () => act("members/" + member.user_id, {action: "remove"})}, "Remove")))),
+        h("div", {class: "card"}, h("h2", null, "Member rankings"), rankTable(leaderboard, start_balance)),
+        g.is_member && !g.is_owner && h("button", {class: "link", onclick: () => {
+          if (confirm("Leave " + g.name + "?")) void api(`/groups/${id}/leave`, {}).then(() => { location.hash = "#/groups"; })
+            .catch(e => { feedback.textContent = messageOf(e); });
+        }}, "Leave group"))));
 }
 
 async function inviteView(code: string): Promise<HTMLElement> {
-  const {group: g} = await api<{group: Group}>("/invites/" + code);
+  const {group: g} = await api<{group: {id: number; name: string | null; is_member: boolean}}>("/invites/" + code);
   if (g.is_member) { location.replace("#/g/" + g.id); return h("div"); }
   if (!user) sessionStorage.setItem("afterJoin", "/i/" + code);
   const err = h("div", {class: "err"});
   return h("div", {class: "card narrow"},
     h("p", {class: "meta", style: "margin:0 0 6px"}, "You're invited to join"),
-    h("h1", {style: "margin-bottom:6px"}, g.name),
-    h("p", {class: "sub"}, (g.is_private ? "Private group" : "Group") + " · run by " + g.owner + " · " + g.members + " member" + (g.members === 1 ? "" : "s")),
-    g.description && h("p", {class: "desc"}, g.description),
+    h("h1", null, g.name ?? "Private group invitation"),
     user ? h("button", {class: "primary", style: "width:100%", onclick: async () => {
         try { const r = await api<{id: number}>(`/invites/${code}/join`, {}); location.hash = "#/g/" + r.id; } catch (e) { err.textContent = messageOf(e); }
       }}, "Join group")
@@ -659,7 +716,7 @@ async function render(): Promise<void> {
   document.title = "Cauldet"; // a market page sets its own title once loaded
   let view: HTMLElement;
   try {
-    const m = route.match(/^\/(m|g|new)\/(\d+)$/), inv = route.match(/^\/i\/([a-z]{16})$/);
+    const m = route.match(/^\/(m|g|new)\/(\d+)$/), inv = route.match(/^\/i\/(t[a-f0-9]{48}|[a-z]{16})$/);
     const [, kind, id = ""] = m ?? [];
     if (kind === "m") view = await marketView(id);
     else if (kind === "g") view = await groupView(id);

@@ -35,7 +35,16 @@ CREATE INDEX IF NOT EXISTS outcome_positions_market ON outcome_positions (market
 CREATE TABLE IF NOT EXISTS groups (
     id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
     owner_id INTEGER NOT NULL, is_private INTEGER NOT NULL DEFAULT 0,
-    invite_code TEXT UNIQUE NOT NULL, created REAL NOT NULL);
+    invite_code TEXT UNIQUE NOT NULL, created REAL NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'public' CHECK (mode IN ('public', 'private', 'invite', 'passcode')),
+    invite_active INTEGER NOT NULL DEFAULT 0 CHECK (invite_active IN (0, 1)),
+    passcode_hash TEXT, access_version INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS group_requests (
+    group_id INTEGER NOT NULL, user_id INTEGER NOT NULL, requested REAL NOT NULL,
+    PRIMARY KEY (group_id, user_id));
+CREATE TABLE IF NOT EXISTS group_passcode_attempts (
+    group_id INTEGER NOT NULL, user_id INTEGER NOT NULL, window INTEGER NOT NULL, attempts INTEGER NOT NULL,
+    PRIMARY KEY (group_id, user_id));
 CREATE TABLE IF NOT EXISTS group_members (
     group_id INTEGER NOT NULL, user_id INTEGER NOT NULL, joined REAL NOT NULL,
     PRIMARY KEY (group_id, user_id));

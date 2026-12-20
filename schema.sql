@@ -3,6 +3,7 @@ CREATE TABLE IF NOT EXISTS users (
     balance REAL NOT NULL CHECK (balance >= -0.000001),
     is_admin INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL,
     notify INTEGER NOT NULL DEFAULT 1,  -- 0 = no notification emails
+    anonymous_mode INTEGER NOT NULL DEFAULT 0 CHECK (anonymous_mode IN (0, 1)),
     unsub_token TEXT);                  -- the secret in this person's unsubscribe link
 CREATE TABLE IF NOT EXISTS markets (
     id INTEGER PRIMARY KEY, question TEXT NOT NULL, description TEXT NOT NULL,
@@ -20,7 +21,8 @@ CREATE TABLE IF NOT EXISTS positions (
 CREATE TABLE IF NOT EXISTS trades (
     id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, market_id INTEGER NOT NULL,
     side TEXT NOT NULL, shares REAL NOT NULL, credits REAL NOT NULL,
-    p_yes_after REAL NOT NULL, ts REAL NOT NULL);
+    p_yes_after REAL NOT NULL, ts REAL NOT NULL,
+    anonymous INTEGER NOT NULL DEFAULT 0 CHECK (anonymous IN (0, 1)));
 CREATE INDEX IF NOT EXISTS trades_market ON trades (market_id, id);
 -- Groups: anyone can make one. Markets in a private group are visible to its members only.
 CREATE TABLE IF NOT EXISTS groups (

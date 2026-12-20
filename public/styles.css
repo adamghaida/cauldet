@@ -135,3 +135,4 @@ footer { border-top: 1px solid var(--line); padding-block: var(--space-4) var(--
   button:not(:disabled):active, .btn:active { transform: none; }
 }
 .card > .tabs { margin-bottom: var(--space-3); }
+.check { display: flex; align-items: center; gap: var(--space-2); min-height: 44px; cursor: pointer; }

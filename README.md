@@ -111,3 +111,12 @@ security problems privately, as [SECURITY.md](SECURITY.md) describes.
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
+
+## Trading privacy
+
+Each execution records its own visibility. The account preference supplies the
+default for new trades and hides the account from leaderboards while enabled.
+An explicit trade override takes precedence, and previous executions keep their
+recorded visibility. The public feed shows the trade size, time and outcome,
+so observers may correlate public activity with other information. Cauldet
+retains internal ownership and the trader's private access to their positions.

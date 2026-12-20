@@ -22,7 +22,7 @@ type Side = "yes" | "no";
 /** A row of `users`. */
 interface UserRow {
   id: number; email: string; name: string; balance: number; is_admin: number; created: number;
-  notify: number; unsub_token: string | null;
+  notify: number; anonymous_mode: number; unsub_token: string | null;
 }
 
 /** A row of `markets`, plus what MARKET_SELECT joins on. */
@@ -188,7 +188,7 @@ async function identify(request: Request, env: Env, domain: string): Promise<str
 }
 
 const userJson = (u: UserRow) => ({id: u.id, name: u.name, email: u.email, balance: u.balance, is_admin: !!u.is_admin,
-                        notify: u.notify !== 0});
+                        notify: u.notify !== 0, anonymous_mode: u.anonymous_mode !== 0});
 
 const marketJson = (m: MarketRow) => ({
   id: m.id, question: m.question, description: m.description, creator: m.creator,
@@ -289,7 +289,8 @@ async function marketDetail(ctx: Ctx, id: number) {
   const [hist, recent, pos] = await ctx.db.batch<Record<string, unknown>>([
     ctx.db.prepare(`SELECT ts, p FROM (SELECT id, ts, p_yes_after AS p FROM trades WHERE market_id = ?
                     ORDER BY id DESC LIMIT 1000) ORDER BY id`).bind(id), // the chart shows the latest 1,000 trades
-    ctx.db.prepare(`SELECT u.name, t.side, t.shares, t.credits, t.ts FROM trades t
+    ctx.db.prepare(`SELECT CASE WHEN t.anonymous = 1 THEN NULL ELSE u.name END AS name,
+                    t.anonymous, t.side, t.shares, t.credits, t.ts FROM trades t
                     JOIN users u ON u.id = t.user_id WHERE t.market_id = ? ORDER BY t.id DESC LIMIT 20`).bind(id),
     ctx.db.prepare("SELECT yes, no FROM positions WHERE user_id = ? AND market_id = ?").bind(ctx.user ? ctx.user.id : -1, id),
   ]);
@@ -327,6 +328,8 @@ async function createMarket(ctx: Ctx, data: Body) {
 
 async function trade(ctx: Ctx, id: number, data: Body) {
   const {db} = ctx, uid = account(ctx).id;
+  if (data.anonymous !== undefined && typeof data.anonymous !== "boolean") throw new ApiError(400, "Bad anonymity setting.");
+  const anonymous = data.anonymous ?? !!account(ctx).anonymous_mode;
   const side = data.side, action = data.action;
   if ((side !== "yes" && side !== "no") || (action !== "buy" && action !== "sell")) throw new ApiError(400, "Bad trade.");
   const amount = numberField(data, "amount", action === "buy" ? "Amount" : "Shares");
@@ -376,8 +379,8 @@ async function trade(ctx: Ctx, id: number, data: Body) {
       db.prepare("UPDATE users SET balance = balance + ? WHERE id = ?").bind(deltaBalance, uid),
       db.prepare("INSERT OR IGNORE INTO positions (user_id, market_id) VALUES (?, ?)").bind(uid, id),
       db.prepare(`UPDATE positions SET ${side} = ${side} + ? WHERE user_id = ? AND market_id = ?`).bind(deltaShares, uid, id),
-      db.prepare("INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts) VALUES (?, ?, ?, ?, ?, ?, ?)")
-        .bind(uid, id, side, deltaShares, -deltaBalance, pAfter, now()),
+      db.prepare("INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts, anonymous) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(uid, id, side, deltaShares, -deltaBalance, pAfter, now(), Number(anonymous)),
     ]);
     return {shares: deltaShares, credits: -deltaBalance, p_yes: pAfter,
             unspent: action === "buy" ? Math.max(0, amount + deltaBalance) : 0,
@@ -425,12 +428,12 @@ async function portfolio(ctx: Ctx) {
 }
 
 // Everyone ranked by cash plus open positions at current prices.
-async function ranking(db: D1Database): Promise<Ranked[]> {
+async function ranking(db: D1Database, includeAnonymous = false): Promise<Ranked[]> {
   type Row = Position & {user_id: number; b: number; q_yes: number; q_no: number; id: number; name: string; balance: number};
   const [pos, users] = await db.batch<Row>([
     db.prepare(`SELECT p.user_id, p.yes, p.no, m.b, m.q_yes, m.q_no FROM positions p
                 JOIN markets m ON m.id = p.market_id WHERE m.status = 'open'`),
-    db.prepare("SELECT id, name, balance FROM users"),
+    db.prepare("SELECT id, name, balance FROM users WHERE anonymous_mode = 0 OR ?").bind(Number(includeAnonymous)),
   ]);
   const holdings: Record<number, number> = {};
   for (const r of pos!.results) {
@@ -537,9 +540,16 @@ async function notifyResolved(env: Env, db: D1Database, id: number): Promise<voi
 
 async function saveSettings(ctx: Ctx, data: Body) {
   const user = account(ctx);
-  if (typeof data.notify !== "boolean") throw new ApiError(400, "Bad setting.");
-  await ctx.db.prepare("UPDATE users SET notify = ? WHERE id = ?").bind(data.notify ? 1 : 0, user.id).run();
-  return {user: userJson({...user, notify: data.notify ? 1 : 0})};
+  const {notify, anonymous_mode} = data;
+  if ((notify === undefined && anonymous_mode === undefined)
+      || (notify !== undefined && typeof notify !== "boolean")
+      || (anonymous_mode !== undefined && typeof anonymous_mode !== "boolean")) throw new ApiError(400, "Bad setting.");
+  const updated = await ctx.db.prepare(`UPDATE users SET notify = COALESCE(?, notify),
+    anonymous_mode = COALESCE(?, anonymous_mode) WHERE id = ? RETURNING *`)
+    .bind(notify === undefined ? null : Number(notify), anonymous_mode === undefined ? null : Number(anonymous_mode), user.id)
+    .first<UserRow>();
+  if (!updated) throw new ApiError(404, "No such account.");
+  return {user: userJson(updated)};
 }
 
 // Admin only: send yourself one email, and get back exactly what the mail service said.
@@ -589,7 +599,7 @@ async function adminUsers(ctx: Ctx) {
             (SELECT COUNT(*) FROM trades t WHERE t.user_id = u.id) AS trades,
             (SELECT MAX(ts) FROM trades t WHERE t.user_id = u.id) AS last_trade,
             (SELECT COUNT(*) FROM group_members gm WHERE gm.user_id = u.id) AS groups
-     FROM users u ORDER BY u.created`).all<Row>(), await ranking(ctx.db)];
+     FROM users u ORDER BY u.created`).all<Row>(), await ranking(ctx.db, true)];
   const worth = new Map(board.map(r => [r.id, r]));
   return {mail_ready: mailReady(ctx.env), users: results.map(u => ({...u, is_admin: !!u.is_admin, notify: u.notify !== 0,
     balance: worth.get(u.id)?.balance ?? 0, net_worth: worth.get(u.id)?.net_worth ?? 0}))};

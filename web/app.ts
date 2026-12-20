@@ -2,7 +2,7 @@
 
 // ---- what the API sends back (see src/worker.ts) ----
 type Side = "yes" | "no";
-interface User { id: number; name: string; email: string; balance: number; is_admin: boolean; notify: boolean; }
+interface User { id: number; name: string; email: string; balance: number; is_admin: boolean; notify: boolean; anonymous_mode: boolean; }
 interface GroupRef { id: number; name: string; is_private: boolean; }
 interface Market {
   id: number; question: string; description: string; creator: string; status: "open" | "resolved"; outcome: Side | null;
@@ -10,7 +10,7 @@ interface Market {
   group: GroupRef | null;
 }
 interface PricePoint { ts: number; p: number; }
-interface Trade { name: string; side: Side; shares: number; credits: number; ts: number; }
+interface Trade { name: string | null; side: Side; shares: number; credits: number; ts: number; }
 interface Position { yes: number; no: number; }
 interface Holding extends Position { market_id: number; question: string; status: "open" | "resolved"; outcome: Side | null; p_yes: number; value: number; }
 interface Ranked { id: number; name: string; balance: number; net_worth: number; }
@@ -230,6 +230,7 @@ async function marketView(id: string): Promise<HTMLElement> {
   document.title = m.question + " · Cauldet";
   const tradable = m.status === "open" && !isClosed(m);
   const state: {action: "buy" | "sell"; side: Side} = {action: "buy", side: "yes"};
+  let anonymous = user?.anonymous_mode ?? false;
   const controls = h("div");
   const actions = segmented("Trade action", ["Buy", "Sell"], index => {
     state.action = index === 0 ? "buy" : "sell";
@@ -287,7 +288,7 @@ async function marketView(id: string): Promise<HTMLElement> {
       if (go.disabled) return;
       go.disabled = true;
       try {
-        await api(`/markets/${id}/trade`, {side: state.side, action: state.action, amount: parseFloat(input.value)});
+        await api(`/markets/${id}/trade`, {side: state.side, action: state.action, amount: parseFloat(input.value), anonymous});
         user = (await api<{user: User | null}>("/me")).user;
         render();
       } catch (e) { err.textContent = messageOf(e); go.disabled = false; }
@@ -304,7 +305,8 @@ async function marketView(id: string): Promise<HTMLElement> {
             onclick: () => { input.value = String(Math.floor(Math.min(me.balance, fits) * 100) / 100); update(); }}, "Max")]
         : ["You hold " + sh(held) + " " + state.side.toUpperCase() + " shares. ",
            held > 0 && h("button", {class: "link", onclick: () => { input.value = String(held); update(); }}, "Sell all")]),
-      preview, go, err);
+      preview, h("label", {class: "check"}, h("input", {type: "checkbox", checked: anonymous,
+        onchange: e => { anonymous = (e.target as HTMLInputElement).checked; }}), "Trade anonymously"), go, err);
   }
   drawPanel();
 
@@ -340,7 +342,7 @@ async function marketView(id: string): Promise<HTMLElement> {
         m.description && h("div", {class: "card"}, h("h2", null, "Resolution criteria"), h("div", {class: "desc"}, m.description)),
         h("div", {class: "card"}, h("h2", null, "Recent trades"),
           trades.length ? h("table", null, trades.map(t => h("tr", null,
-            h("td", null, t.name),
+            h("td", null, t.name ?? "Anonymous"),
             h("td", null, t.shares > 0 ? "bought " : "sold ", h("span", {class: "tag " + t.side}, t.side.toUpperCase())),
             h("td", {class: "num"}, sh(Math.abs(t.shares)) + " sh"),
             h("td", {class: "num"}, cr(Math.abs(t.credits)) + " cr"))))
@@ -436,20 +438,26 @@ async function leaderboardView(): Promise<HTMLElement> {
 // ---- settings ----
 function settingsView(): HTMLElement {
   if (!user) { location.replace(signInHref()); return h("div"); }
-  const box = h("input", {type: "checkbox", checked: user.notify, style: "width:auto;margin:0 8px 0 0"});
-  const note = h("div", {class: "hint"});
-  box.addEventListener("change", async () => {
-    try { user = (await api<{user: User}>("/settings", {notify: box.checked})).user; note.textContent = box.checked ? "Saved. Emails are on." : "Saved. Emails are off."; }
-    catch (e) { box.checked = !box.checked; note.textContent = messageOf(e); }
-  });
-  return h("div", {class: "wide"},
-    h("h1", null, "Settings"),
-    h("p", {class: "sub"}, user.name + " · " + myEmail),
-    h("div", {class: "card"},
-      h("h2", null, "Email"),
-      h("label", {style: "display:flex;align-items:center;font-size:15px;color:var(--ink)"}, box, "Email me about new markets and results"),
-      h("div", {class: "hint"}, "You get an email when a market opens for everyone or in a group you're in, and when a market you hold shares in is resolved."),
-      note));
+  function preference(key: "notify" | "anonymous_mode", title: string, label: string, description: string) {
+    const box = h("input", {type: "checkbox", checked: user?.[key]});
+    const note = h("div", {class: "hint", role: "status"});
+    box.addEventListener("change", async () => {
+      box.disabled = true;
+      try {
+        user = (await api<{user: User}>("/settings", {[key]: box.checked})).user;
+        note.textContent = "Saved.";
+      } catch (e) { box.checked = !box.checked; note.textContent = messageOf(e); }
+      finally { box.disabled = false; }
+    });
+    return h("section", {class: "card"}, h("h2", null, title), h("label", {class: "check"}, box, label),
+      h("p", {class: "hint"}, description), note);
+  }
+  return h("div", {class: "wide stack"},
+    h("div", null, h("h1", null, "Settings"), h("p", {class: "sub"}, user.name + " · " + myEmail)),
+    preference("notify", "Email", "Email me about new markets and results",
+      "Get updates for campus markets, your groups and markets you hold shares in."),
+    preference("anonymous_mode", "Privacy", "Default to anonymous trading",
+      "New trades default to anonymous and your account is hidden from leaderboards. Each trade can override this. Earlier trades keep their original visibility. Cauldet retains ownership for accounting and authorized administration."));
 }
 
 // ---- admin ----

@@ -76,6 +76,25 @@ async function run(): Promise<void> {
   check("buying then selling everything returns the same credits", r.status === 200 && near(r.data.credits, -100, 1e-6) && near(r.data.p_yes, 0.5), r);
   r = await call("ada", "/me"); check("balance back to 1,000", near(r.data.user.balance, 1000, 1e-6), r);
 
+  // --- privacy defaults and explicit per-trade overrides
+  r = await call("ada", "/settings", {anonymous_mode: true});
+  check("anonymous preference saved", r.status === 200 && r.data.user.anonymous_mode === true, r);
+  r = await call("ada", "/markets/1/trade", {side: "yes", action: "buy", amount: 20});
+  const privateShares = r.data.shares;
+  check("can buy privately by default", r.status === 200 && privateShares > 0, r);
+  r = await call("ada", "/markets/1/trade", {side: "yes", action: "sell", amount: privateShares, anonymous: false});
+  check("can override default when selling", r.status === 200, r);
+  r = await call(null, "/markets/1");
+  check("public feed redacts only anonymous trade", r.data.trades[0].name === "Ada"
+    && r.data.trades[1].name === null && !("user_id" in r.data.trades[1]), r);
+  r = await call(null, "/leaderboard");
+  check("anonymous account hidden from rankings", r.data.leaderboard.every((row: {name: string}) => row.name !== "Ada"), r);
+  await call("ada", "/settings", {anonymous_mode: false});
+  r = await call("ada", "/markets/1/trade", {side: "no", action: "buy", amount: 20});
+  await call("ada", "/markets/1/trade", {side: "no", action: "sell", amount: r.data.shares, anonymous: true});
+  r = await call(null, "/markets/1");
+  check("explicit anonymous sell is redacted", r.data.trades[0].name === null && r.data.trades[1].name === "Ada", r);
+
   // --- the 1%-99% limit: an oversized buy fills to the line, the rest stays with the buyer
   r = await call("bob", "/markets/1/trade", {side: "yes", action: "buy", amount: 1000});
   check("all-in buy stops at 99%", r.status === 200 && near(r.data.p_yes, 0.99, 1e-9) && r.data.unspent > 500 && near(r.data.credits + r.data.unspent, 1000, 1e-6), r);

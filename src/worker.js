@@ -116,7 +116,8 @@ async function identify(request, env, domain) {
   return emailAllowed(email, domain) ? email : null;
 }
 
-const userJson = u => ({id: u.id, name: u.name, email: u.email, balance: u.balance, is_admin: !!u.is_admin});
+const userJson = u => ({id: u.id, name: u.name, email: u.email, balance: u.balance, is_admin: !!u.is_admin,
+                        notify: u.notify !== 0});
 
 const marketJson = m => ({
   id: m.id, question: m.question, description: m.description, creator: m.creator,
@@ -190,8 +191,8 @@ async function join(ctx, data) {
   const name = textField(data, "name", 2, 40, "Display name");
   try {
     await ctx.db.prepare(
-      `INSERT INTO users (email, name, balance, is_admin, created)
-       VALUES (?, ?, ?, (SELECT COUNT(*) = 0 FROM users), ?)`)
+      `INSERT INTO users (email, name, balance, is_admin, created, unsub_token)
+       VALUES (?, ?, ?, (SELECT COUNT(*) = 0 FROM users), ?, lower(hex(randomblob(16))))`)
       .bind(ctx.email, name, START_BALANCE, now()).run();
   } catch (e) {
     if (String(e.message).includes("UNIQUE")) throw new ApiError(409, "You already have an account.");
@@ -246,6 +247,7 @@ async function createMarket(ctx, data) {
   const res = await ctx.db.prepare(
     "INSERT INTO markets (question, description, creator_id, b, closes_at, created, group_id) VALUES (?, ?, ?, ?, ?, ?, ?)")
     .bind(question, description, ctx.user.id, LIQUIDITY, closesAt, now(), groupId).run();
+  ctx.later(notifyNewMarket(ctx.env, ctx.db, res.meta.last_row_id));
   return {id: res.meta.last_row_id};
 }
 
@@ -329,6 +331,7 @@ async function resolve(ctx, id, data) {
       db.prepare("UPDATE markets SET status = 'resolved', outcome = ?, resolved_at = ?, version = version + 1 WHERE id = ?")
         .bind(outcome, now(), id),
     ]);
+    ctx.later(notifyResolved(ctx.env, ctx.db, id));
     return {ok: true};
   });
 }
@@ -367,17 +370,142 @@ async function leaderboard(ctx) {
   return {leaderboard: await ranking(ctx.db), start_balance: START_BALANCE};
 }
 
+// ---- email notifications ------------------------------------------------------------
+// Sent through Resend (resend.com). Needs the RESEND_API_KEY secret plus MAIL_FROM and SITE_URL;
+// without them nothing is sent and everything else works as usual.
+
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const oneLine = s => String(s).replace(/\s+/g, " ").trim();
+const mailReady = env => !!(env.RESEND_API_KEY && env.MAIL_FROM && env.SITE_URL);
+const site = env => String(env.SITE_URL).replace(/\/+$/, "");
+
+// messages: [{to, token, subject, heading, lines: [text], link, linkText}], one per person,
+// because each carries that person's own unsubscribe link.
+async function sendEmails(env, messages) {
+  if (!mailReady(env)) return {sent: 0, error: "Email isn't set up yet."};
+  let sent = 0;
+  for (let i = 0; i < messages.length; i += 100) { // Resend takes up to 100 emails per request
+    const batch = messages.slice(i, i + 100).map(m => {
+      const unsub = `${site(env)}/unsubscribe?t=${m.token}`;
+      const foot = "You get these because you have a Cauldet account. Credits are in-game points with no cash value.";
+      return {
+        from: env.MAIL_FROM, to: [m.to], subject: oneLine(m.subject).slice(0, 150),
+        text: [m.heading, "", ...m.lines, "", `${m.linkText}: ${m.link}`, "", foot, `Unsubscribe: ${unsub}`].join("\n"),
+        html: `<div style="font-family:Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;color:#0a0a0a">
+<p style="font-size:14px;margin:0 0 24px"><span style="color:#c41230">&#9679;</span> <b>cauldet</b></p>
+<h1 style="font-size:24px;line-height:1.25;font-weight:500;margin:0 0 16px">${esc(m.heading)}</h1>
+${m.lines.map(l => `<p style="font-size:15px;line-height:1.5;margin:0 0 12px">${esc(l)}</p>`).join("\n")}
+<p style="margin:24px 0"><a href="${esc(m.link)}" style="background:#c41230;color:#fff;text-decoration:none;padding:12px 20px;font-size:15px;display:inline-block">${esc(m.linkText)}</a></p>
+<p style="font-size:12px;line-height:1.5;color:#5c5c5c;border-top:1px solid #e4e4e4;padding-top:16px;margin:32px 0 0">${foot}
+<a href="${esc(unsub)}" style="color:#5c5c5c">Unsubscribe</a></p></div>`,
+        headers: {"List-Unsubscribe": `<${unsub}>`, "List-Unsubscribe-Post": "List-Unsubscribe=One-Click"},
+      };
+    });
+    const res = await fetch((env.RESEND_API_URL || "https://api.resend.com") + "/emails/batch", {
+      method: "POST", headers: {Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json",
+                                "User-Agent": "cauldet"}, // Resend rejects requests with no User-Agent
+      body: JSON.stringify(batch)});
+    if (!res.ok) return {sent, error: `Resend answered ${res.status}: ${(await res.text()).slice(0, 300)}`};
+    sent += batch.length;
+  }
+  return {sent};
+}
+
+// A new market emails everyone it's for (a group's members, or the whole campus), except its creator.
+async function notifyNewMarket(env, db, id) {
+  if (!mailReady(env)) return;
+  const m = await db.prepare(MARKET_SELECT + " WHERE m.id = ?").bind(id).first();
+  if (!m) return;
+  // Someone creating markets in bulk shouldn't be able to flood inboxes: only their first three an hour send email.
+  const recent = await db.prepare("SELECT COUNT(*) AS n FROM markets WHERE creator_id = ? AND created > ?")
+    .bind(m.creator_id, now() - 3600).first();
+  if (recent.n > 3) return;
+  const {results} = await db.prepare(m.group_id
+    ? `SELECT u.email, u.unsub_token FROM users u JOIN group_members gm ON gm.user_id = u.id
+       WHERE gm.group_id = ?1 AND u.notify = 1 AND u.unsub_token IS NOT NULL AND u.id != ?2`
+    : `SELECT u.email, u.unsub_token FROM users u
+       WHERE ?1 IS NULL AND u.notify = 1 AND u.unsub_token IS NOT NULL AND u.id != ?2`).bind(m.group_id, m.creator_id).all();
+  const lines = [`${m.creator} opened a new market${m.group_id ? ` in ${m.group_name}` : ""}. It starts at 50%.`];
+  if (m.description) lines.push(oneLine(m.description).slice(0, 300));
+  const out = await sendEmails(env, results.map(u => ({
+    to: u.email, token: u.unsub_token, subject: `New market: ${m.question}`,
+    heading: m.question, lines, link: `${site(env)}/#/m/${id}`, linkText: "See the market"})));
+  if (out.error) console.error("new-market email:", out.error);
+}
+
+// A resolution emails everyone who held shares in the market, with what they were paid.
+async function notifyResolved(env, db, id) {
+  if (!mailReady(env)) return;
+  const m = await db.prepare(MARKET_SELECT + " WHERE m.id = ?").bind(id).first();
+  if (!m || m.status !== "resolved") return;
+  const {results} = await db.prepare(
+    `SELECT u.email, u.unsub_token, p.yes, p.no FROM positions p JOIN users u ON u.id = p.user_id
+     WHERE p.market_id = ? AND (p.yes > 0.005 OR p.no > 0.005) AND u.notify = 1 AND u.unsub_token IS NOT NULL`).bind(id).all();
+  const OUT = m.outcome.toUpperCase();
+  const out = await sendEmails(env, results.map(u => {
+    const paid = Math.round(u[m.outcome]);
+    const held = [u.yes > 0.005 && `${Math.round(u.yes)} YES`, u.no > 0.005 && `${Math.round(u.no)} NO`].filter(Boolean).join(" and ");
+    return {to: u.email, token: u.unsub_token, subject: `Resolved ${OUT}: ${m.question}`,
+      heading: `Resolved ${OUT}: ${m.question}`,
+      lines: [`You held ${held} shares. ` + (paid > 0 ? `You were paid ${paid.toLocaleString("en-US")} credits.` : "They paid nothing this time.")],
+      link: `${site(env)}/#/m/${id}`, linkText: "See the market"};
+  }));
+  if (out.error) console.error("resolution email:", out.error);
+}
+
+async function saveSettings(ctx, data) {
+  if (typeof data.notify !== "boolean") throw new ApiError(400, "Bad setting.");
+  await ctx.db.prepare("UPDATE users SET notify = ? WHERE id = ?").bind(data.notify ? 1 : 0, ctx.user.id).run();
+  return {user: userJson({...ctx.user, notify: data.notify ? 1 : 0})};
+}
+
+// Admin only: send yourself one email, and get back exactly what the mail service said.
+async function adminTestEmail(ctx) {
+  if (!ctx.user.is_admin) throw new ApiError(403, "Only the admin can do this.");
+  let token = ctx.user.unsub_token;
+  if (!token) {
+    await ctx.db.prepare("UPDATE users SET unsub_token = lower(hex(randomblob(16))) WHERE id = ?").bind(ctx.user.id).run();
+    token = (await ctx.db.prepare("SELECT unsub_token FROM users WHERE id = ?").bind(ctx.user.id).first()).unsub_token;
+  }
+  const out = await sendEmails(ctx.env, [{to: ctx.user.email, token, subject: "Cauldet test email",
+    heading: "Email is working", lines: ["This is a test from the People page. New markets and resolutions will arrive like this."],
+    link: `${ctx.env.SITE_URL ? site(ctx.env) : ""}/#/`, linkText: "Open Cauldet"}]);
+  if (out.error) throw new ApiError(502, out.error);
+  return {ok: true, to: ctx.user.email};
+}
+
+// The page behind an email's unsubscribe link. Looking at it changes nothing (mail scanners
+// open links); pressing the button, or a mail app's own one-click unsubscribe, does.
+async function unsubscribe(request, env, url) {
+  const token = url.searchParams.get("t") || "";
+  const page = (title, body, status = 200) => new Response(
+    `<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${title} · Cauldet</title><body style="font-family:Helvetica,Arial,sans-serif;max-width:420px;margin:15vh auto;padding:0 24px;color:#0a0a0a">
+<p style="font-size:14px"><span style="color:#c41230">&#9679;</span> <b>cauldet</b></p><h1 style="font-weight:500">${title}</h1>${body}</body></html>`,
+    {status, headers: {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}});
+  const user = /^[a-f0-9]{32}$/.test(token)
+    && await env.DB.prepare("SELECT id, notify FROM users WHERE unsub_token = ?").bind(token).first();
+  if (!user) return page("That link doesn't work", "<p>You can turn emails off from Settings on Cauldet instead.</p>", 404);
+  if (request.method === "POST") {
+    await env.DB.prepare("UPDATE users SET notify = 0 WHERE id = ?").bind(user.id).run();
+    return page("You're unsubscribed", `<p>Cauldet won't email you again. You can turn emails back on from Settings.</p><p><a href="/" style="color:#c41230">Back to Cauldet</a></p>`);
+  }
+  if (!user.notify) return page("You're unsubscribed", `<p>Cauldet isn't emailing you.</p><p><a href="/" style="color:#c41230">Back to Cauldet</a></p>`);
+  return page("Stop Cauldet emails?", `<p>No more emails about new markets or results.</p>
+<form method="POST"><button style="font:inherit;background:#c41230;color:#fff;border:0;padding:12px 20px;cursor:pointer">Unsubscribe</button></form>`);
+}
+
 // Admin only: every account with its email. Emails are shown to nobody else.
 async function adminUsers(ctx) {
   if (!ctx.user.is_admin) throw new ApiError(403, "Only the admin can see this.");
   const [{results}, board] = [await ctx.db.prepare(
-    `SELECT u.id, u.name, u.email, u.is_admin, u.created,
+    `SELECT u.id, u.name, u.email, u.is_admin, u.created, u.notify,
             (SELECT COUNT(*) FROM trades t WHERE t.user_id = u.id) AS trades,
             (SELECT MAX(ts) FROM trades t WHERE t.user_id = u.id) AS last_trade,
             (SELECT COUNT(*) FROM group_members gm WHERE gm.user_id = u.id) AS groups
      FROM users u ORDER BY u.created`).all(), await ranking(ctx.db)];
   const worth = new Map(board.map(r => [r.id, r]));
-  return {users: results.map(u => ({...u, is_admin: !!u.is_admin,
+  return {mail_ready: mailReady(ctx.env), users: results.map(u => ({...u, is_admin: !!u.is_admin, notify: u.notify !== 0,
     balance: worth.get(u.id).balance, net_worth: worth.get(u.id).net_worth}))};
 }
 
@@ -494,6 +622,8 @@ const ROUTES = [ // method, path pattern, handler, who
   ["GET", /^\/api\/portfolio$/, portfolio, ACCOUNT],
   ["GET", /^\/api\/leaderboard$/, leaderboard, PUBLIC],
   ["GET", /^\/api\/admin\/users$/, adminUsers, ACCOUNT],
+  ["POST", /^\/api\/admin\/test-email$/, adminTestEmail, ACCOUNT],
+  ["POST", /^\/api\/settings$/, saveSettings, ACCOUNT],
   ["GET", /^\/api\/groups$/, listGroups, PUBLIC],
   ["POST", /^\/api\/groups$/, createGroup, ACCOUNT],
   ["GET", /^\/api\/groups\/(\d+)$/, groupDetail, PUBLIC],
@@ -503,9 +633,11 @@ const ROUTES = [ // method, path pattern, handler, who
   ["POST", /^\/api\/invites\/([a-z]{16})\/join$/, acceptInvite, ACCOUNT],
 ];
 
-async function handle(request, env) {
+async function handle(request, env, exec) {
   const url = new URL(request.url);
-  const ctx = {db: env.DB, domain: (env.ALLOWED_DOMAIN || "cmu.edu").toLowerCase(), email: null, user: null};
+  // `later` runs something (an email send) after the response has gone out, without failing the request.
+  const later = p => { const q = p.catch(e => console.error(e && e.stack || e)); if (exec && exec.waitUntil) exec.waitUntil(q); };
+  const ctx = {env, later, db: env.DB, domain: (env.ALLOWED_DOMAIN || "cmu.edu").toLowerCase(), email: null, user: null};
   const json = (code, obj) => {
     const headers = {"Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"};
     return new Response(JSON.stringify(obj), {status: code, headers});
@@ -579,7 +711,7 @@ function logout(env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, exec) {
     const url = new URL(request.url);
     if (url.hostname === "polycmu.adam.cm") { // the site's old address
       url.hostname = "cauldet.adam.cm"; url.protocol = "https:";
@@ -589,7 +721,8 @@ export default {
       url.protocol = "https:";
       return Response.redirect(url.toString(), 301);
     }
-    if (url.pathname.startsWith("/api/")) return handle(request, env);
+    if (url.pathname.startsWith("/api/")) return handle(request, env, exec);
+    if (url.pathname === "/unsubscribe") return unsubscribe(request, env, url);
     if (url.pathname === "/login") {
       try { return await login(request, env, url); }
       catch (e) { return new Response("Sign-in is temporarily unavailable. Try again shortly.", {status: 503}); }

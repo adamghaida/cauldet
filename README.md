@@ -29,6 +29,10 @@ Carnegie Mellon University.
 - **Resolution.** The admin resolves each market; every winning share pays one
   credit. The first person to join is the admin. A group's owner can also
   resolve that group's markets.
+- **Email notifications.** A new market emails the people it's for (everyone,
+  or a group's members); a resolution emails everyone who held shares, with
+  what they were paid. Every email has an unsubscribe link, and Settings has
+  an on/off switch.
 - **People page.** The admin can see every account with its email. Nobody
   else sees anyone's email.
 - **Portfolio and leaderboard.** Everyone starts with 1,000 credits and is
@@ -78,6 +82,11 @@ header (`anon` for a signed-out visitor). Never set `DEV_EMAIL` on a deployed Wo
 5. Copy the team domain and the application's AUD tag into
    `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` in `wrangler.toml`, set
    `ALLOWED_DOMAIN`, and deploy again.
+
+6. Optional, for email: verify a sending domain at [Resend](https://resend.com),
+   set `MAIL_FROM` and `SITE_URL` in `wrangler.toml`, and store the API key
+   with `npx wrangler secret put RESEND_API_KEY`. Without the key no email is
+   sent. The People page has a button that sends the admin a test email.
 
 Until `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` are set, nobody can sign in, so
 the site is read-only. The values in this repository belong to the original deployment; they

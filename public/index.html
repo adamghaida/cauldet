@@ -174,7 +174,7 @@ function renderBar() {
       user && user.is_admin && link("/admin", "People")),
     user
       ? h("div", {class: "who"}, h("span", {class: "bal"}, cr(user.balance) + " cr"),
-          h("span", null, user.name + (user.is_admin ? " (admin)" : "")),
+          h("a", {href: "#/settings", title: "Settings"}, user.name + (user.is_admin ? " (admin)" : "")),
           h("a", {href: "/logout", style: "color:var(--muted)"}, "Log out"))
       : h("div", {class: "who"}, h("a", {href: signInHref(), class: "btn primary"}, signInText())));
 }
@@ -437,10 +437,36 @@ async function leaderboardView() {
     h("div", {class: "card"}, rankTable(leaderboard, start_balance)));
 }
 
+// ---- settings ----
+function settingsView() {
+  if (!user) { location.replace(signInHref()); return h("div"); }
+  const box = h("input", {type: "checkbox", checked: user.notify, style: "width:auto;margin:0 8px 0 0"});
+  const note = h("div", {class: "hint"});
+  box.addEventListener("change", async () => {
+    try { user = (await api("/settings", {notify: box.checked})).user; note.textContent = box.checked ? "Saved. Emails are on." : "Saved. Emails are off."; }
+    catch (e) { box.checked = !box.checked; note.textContent = e.message; }
+  });
+  return h("div", {class: "wide"},
+    h("h1", null, "Settings"),
+    h("p", {class: "sub"}, user.name + " · " + myEmail),
+    h("div", {class: "card"},
+      h("h2", null, "Email"),
+      h("label", {style: "display:flex;align-items:center;font-size:15px;color:var(--ink)"}, box, "Email me about new markets and results"),
+      h("div", {class: "hint"}, "You get an email when a market opens for everyone or in a group you're in, and when a market you hold shares in is resolved."),
+      note));
+}
+
 // ---- admin ----
 async function adminView() {
   if (!user || !user.is_admin) { location.replace("#/"); return h("div"); }
-  const {users} = await api("/admin/users");
+  const {users, mail_ready} = await api("/admin/users");
+  const mailNote = h("span", {class: "meta"}, mail_ready ? "Email is set up." : "Email isn't set up yet, so nothing is being sent.");
+  const test = h("button", {onclick: async () => {
+    test.disabled = true; mailNote.textContent = "Sending…";
+    try { const r = await api("/admin/test-email", {}); mailNote.textContent = "Sent to " + r.to + ". Check your inbox."; }
+    catch (e) { mailNote.textContent = e.message; }
+    test.disabled = false;
+  }}, "Send me a test email");
   const emails = users.map(u => u.email).join(", ");
   const copy = h("button", {onclick: async () => {
     try { await navigator.clipboard.writeText(emails); copy.textContent = "Copied"; } catch (e) { copy.textContent = "Couldn't copy"; }
@@ -450,12 +476,14 @@ async function adminView() {
       h("div", null, h("h1", null, "People"),
         h("p", {class: "sub", style: "margin:0"}, users.length + " account" + (users.length === 1 ? "" : "s") + ". Only you can see this page.")),
       copy),
+    h("div", {style: "display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:16px 0 20px"}, test, mailNote),
     h("div", {class: "card", style: "overflow-x:auto"}, h("table", null,
-      h("tr", null, h("th", null, "Name"), h("th", null, "Email"), h("th", null, "Joined"), h("th", null, "Last trade"),
+      h("tr", null, h("th", null, "Name"), h("th", null, "Email"), h("th", null, "Emails"), h("th", null, "Joined"), h("th", null, "Last trade"),
         h("th", {class: "num"}, "Trades"), h("th", {class: "num"}, "Groups"), h("th", {class: "num"}, "Cash"), h("th", {class: "num"}, "Net worth")),
       users.map(u => h("tr", null,
         h("td", {style: "font-weight:600;white-space:nowrap"}, u.name + (u.is_admin ? " (admin)" : "")),
         h("td", null, h("a", {href: "mailto:" + u.email, style: "text-decoration:underline;text-underline-offset:3px"}, u.email)),
+        h("td", null, u.notify ? "on" : "off"),
         h("td", {style: "white-space:nowrap"}, when(u.created)),
         h("td", {style: "white-space:nowrap"}, u.last_trade ? when(u.last_trade) : "never"),
         h("td", {class: "num"}, u.trades), h("td", {class: "num"}, u.groups),
@@ -563,6 +591,7 @@ async function render() {
     else if (inv) view = await inviteView(inv[1]);
     else if (route === "/groups") view = await groupsView();
     else if (route === "/admin") view = await adminView();
+    else if (route === "/settings") view = settingsView();
     else if (route === "/groups/new") view = newGroupView();
     else if (route === "/join") view = joinView();
     else if (route === "/new") view = await newMarketView();

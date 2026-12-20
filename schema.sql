@@ -1,7 +1,9 @@
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
     balance REAL NOT NULL CHECK (balance >= -0.000001),
-    is_admin INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL);
+    is_admin INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL,
+    notify INTEGER NOT NULL DEFAULT 1,  -- 0 = no notification emails
+    unsub_token TEXT);                  -- the secret in this person's unsubscribe link
 CREATE TABLE IF NOT EXISTS markets (
     id INTEGER PRIMARY KEY, question TEXT NOT NULL, description TEXT NOT NULL,
     creator_id INTEGER NOT NULL, b REAL NOT NULL,

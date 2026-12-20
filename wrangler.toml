@@ -18,6 +18,11 @@ ALLOWED_DOMAIN = "cmu.edu"
 # If either is empty nobody can sign in, so the site is read-only.
 ACCESS_TEAM_DOMAIN = "holy-cell-fe14.cloudflareaccess.com"
 ACCESS_AUD = "712bf10fde2b180e2d235658bbae04a068150cb657e14a6f68fc124825f404d5"
+# Email notifications, sent through Resend. They also need the RESEND_API_KEY secret:
+#   npx wrangler secret put RESEND_API_KEY
+# Until that secret is set, no email is sent.
+MAIL_FROM = "Cauldet <notify@cauldet.adam.cm>"
+SITE_URL = "https://cauldet.adam.cm"
 
 [[d1_databases]]
 binding = "DB"

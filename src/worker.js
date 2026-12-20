@@ -121,16 +121,26 @@ const marketJson = m => ({
   status: m.status, outcome: m.outcome, closes_at: m.closes_at, created: m.created, b: m.b,
   q_yes: m.q_yes, q_no: m.q_no, p_yes: priceYes(m.b, m.q_yes, m.q_no),
   volume: m.volume, traders: m.traders,
+  group: m.group_id ? {id: m.group_id, name: m.group_name, is_private: !!m.group_private} : null,
 });
 
 const MARKET_SELECT = `
 SELECT m.*, u.name AS creator,
+       g.name AS group_name, g.is_private AS group_private, g.owner_id AS group_owner,
        COALESCE((SELECT SUM(ABS(credits)) FROM trades t WHERE t.market_id = m.id), 0) AS volume,
        (SELECT COUNT(DISTINCT user_id) FROM trades t WHERE t.market_id = m.id) AS traders
-FROM markets m JOIN users u ON u.id = m.creator_id`;
+FROM markets m JOIN users u ON u.id = m.creator_id LEFT JOIN groups g ON g.id = m.group_id`;
 
-async function getMarket(db, id) {
-  const m = await db.prepare(MARKET_SELECT + " WHERE m.id = ?").bind(id).first();
+// True for markets this person may see: campus-wide ones, ones in public groups,
+// and ones in private groups they belong to. Takes one bound value, the user id.
+const VISIBLE = `(m.group_id IS NULL OR g.is_private = 0 OR EXISTS
+  (SELECT 1 FROM group_members gm WHERE gm.group_id = m.group_id AND gm.user_id = ?))`;
+
+const uidOf = ctx => ctx.user ? ctx.user.id : -1;
+
+// A market the person can't see looks the same as one that doesn't exist.
+async function getMarket(db, id, uid) {
+  const m = await db.prepare(MARKET_SELECT + " WHERE m.id = ? AND " + VISIBLE).bind(id, uid).first();
   if (!m) throw new ApiError(404, "No such market.");
   return m;
 }
@@ -194,12 +204,13 @@ async function me(ctx) {
 }
 
 async function listMarkets(ctx) {
-  const {results} = await ctx.db.prepare(MARKET_SELECT + " ORDER BY m.status = 'open' DESC, m.created DESC").all();
+  const {results} = await ctx.db.prepare(MARKET_SELECT + " WHERE " + VISIBLE +
+    " ORDER BY m.status = 'open' DESC, m.created DESC").bind(uidOf(ctx)).all();
   return {markets: results.map(marketJson)};
 }
 
 async function marketDetail(ctx, id) {
-  const m = await getMarket(ctx.db, id);
+  const m = await getMarket(ctx.db, id, uidOf(ctx));
   const [hist, recent, pos] = await ctx.db.batch([
     ctx.db.prepare(`SELECT ts, p FROM (SELECT id, ts, p_yes_after AS p FROM trades WHERE market_id = ?
                     ORDER BY id DESC LIMIT 1000) ORDER BY id`).bind(id), // the chart shows the latest 1,000 trades
@@ -209,6 +220,7 @@ async function marketDetail(ctx, id) {
   ]);
   return {
     market: marketJson(m),
+    can_resolve: !!ctx.user && (!!ctx.user.is_admin || m.group_owner === ctx.user.id),
     history: [{ts: m.created, p: 0.5}, ...hist.results],
     trades: recent.results,
     position: pos.results[0] || {yes: 0, no: 0},
@@ -222,9 +234,16 @@ async function createMarket(ctx, data) {
   const closesAt = numberField(data, "closes_at", "Closing time");
   if (closesAt <= now()) throw new ApiError(400, "Closing time must be in the future.");
   if (closesAt > now() + 10 * 365 * 86400) throw new ApiError(400, "Closing time is too far away.");
+  let groupId = null;
+  if (data.group_id != null) {
+    groupId = numberField(data, "group_id", "Group");
+    const member = Number.isSafeInteger(groupId) && await ctx.db.prepare(
+      "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?").bind(groupId, ctx.user.id).first();
+    if (!member) throw new ApiError(403, "Join that group before adding a market to it.");
+  }
   const res = await ctx.db.prepare(
-    "INSERT INTO markets (question, description, creator_id, b, closes_at, created) VALUES (?, ?, ?, ?, ?, ?)")
-    .bind(question, description, ctx.user.id, LIQUIDITY, closesAt, now()).run();
+    "INSERT INTO markets (question, description, creator_id, b, closes_at, created, group_id) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .bind(question, description, ctx.user.id, LIQUIDITY, closesAt, now(), groupId).run();
   return {id: res.meta.last_row_id};
 }
 
@@ -235,7 +254,7 @@ async function trade(ctx, id, data) {
   const amount = numberField(data, "amount", action === "buy" ? "Amount" : "Shares");
 
   return withRetry(async () => {
-    const m = await getMarket(db, id);
+    const m = await getMarket(db, id, uid);
     if (m.status !== "open") throw new ApiError(400, "This market is resolved.");
     if (m.closes_at <= now()) throw new ApiError(400, "Trading has closed on this market.");
     const [userRow, pos] = await db.batch([
@@ -280,11 +299,14 @@ async function trade(ctx, id, data) {
 
 async function resolve(ctx, id, data) {
   const {db} = ctx;
-  if (!ctx.user.is_admin) throw new ApiError(403, "Only the admin can resolve markets.");
   const outcome = data.outcome;
   if (!["yes", "no"].includes(outcome)) throw new ApiError(400, "Outcome must be yes or no.");
   return withRetry(async () => {
-    const m = await getMarket(db, id);
+    const m = await getMarket(db, id, ctx.user.id);
+    // The admin resolves campus-wide markets; a group's owner can also resolve that group's markets.
+    if (!ctx.user.is_admin && m.group_owner !== ctx.user.id) {
+      throw new ApiError(403, m.group_id ? "Only the group's owner or the admin can resolve this." : "Only the admin can resolve markets.");
+    }
     if (m.status !== "open") throw new ApiError(400, "Already resolved.");
     // Each winning share pays 1 credit; losing shares pay nothing.
     await db.batch([
@@ -312,11 +334,12 @@ async function portfolio(ctx) {
   })};
 }
 
-async function leaderboard(ctx) {
-  const [pos, users] = await ctx.db.batch([
-    ctx.db.prepare(`SELECT p.user_id, p.yes, p.no, m.b, m.q_yes, m.q_no FROM positions p
-                    JOIN markets m ON m.id = p.market_id WHERE m.status = 'open'`),
-    ctx.db.prepare("SELECT id, name, balance FROM users"),
+// Everyone ranked by cash plus open positions at current prices.
+async function ranking(db) {
+  const [pos, users] = await db.batch([
+    db.prepare(`SELECT p.user_id, p.yes, p.no, m.b, m.q_yes, m.q_no FROM positions p
+                JOIN markets m ON m.id = p.market_id WHERE m.status = 'open'`),
+    db.prepare("SELECT id, name, balance FROM users"),
   ]);
   const holdings = {};
   for (const r of pos.results) {
@@ -325,8 +348,110 @@ async function leaderboard(ctx) {
   }
   const board = users.results.map(r => ({id: r.id, name: r.name, balance: r.balance,
                                          net_worth: r.balance + (holdings[r.id] || 0)}));
-  board.sort((a, b) => b.net_worth - a.net_worth);
-  return {leaderboard: board, start_balance: START_BALANCE};
+  return board.sort((a, b) => b.net_worth - a.net_worth);
+}
+
+async function leaderboard(ctx) {
+  return {leaderboard: await ranking(ctx.db), start_balance: START_BALANCE};
+}
+
+// ---- groups -------------------------------------------------------------------
+
+const GROUP_SELECT = `
+SELECT g.id, g.name, g.description, g.is_private, g.owner_id, g.invite_code, u.name AS owner,
+       (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id = g.id) AS members,
+       (SELECT COUNT(*) FROM markets m WHERE m.group_id = g.id) AS markets,
+       EXISTS (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ?) AS is_member
+FROM groups g JOIN users u ON u.id = g.owner_id`;
+
+// The invite code goes only to members: it is what lets someone into a private group.
+const groupJson = (g, uid) => ({
+  id: g.id, name: g.name, description: g.description, is_private: !!g.is_private, owner: g.owner,
+  members: g.members, markets: g.markets, is_member: !!g.is_member, is_owner: g.owner_id === uid,
+  invite_code: g.is_member ? g.invite_code : undefined,
+});
+
+function inviteCode() {
+  const letters = "abcdefghjkmnpqrstuvwxyz"; // letters only, so a code never looks like an id
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), n => letters[n % letters.length]).join("");
+}
+
+// A private group looks the same to outsiders as one that doesn't exist.
+async function getGroup(ctx, id) {
+  const g = await ctx.db.prepare(GROUP_SELECT + " WHERE g.id = ?").bind(uidOf(ctx), id).first();
+  if (!g || (g.is_private && !g.is_member)) throw new ApiError(404, "No such group.");
+  return g;
+}
+
+async function listGroups(ctx) {
+  const uid = uidOf(ctx);
+  const {results} = await ctx.db.prepare(GROUP_SELECT + ` WHERE g.is_private = 0 OR EXISTS
+      (SELECT 1 FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ?)
+    ORDER BY is_member DESC, members DESC, g.id DESC`).bind(uid, uid).all();
+  return {groups: results.map(g => groupJson(g, uid))};
+}
+
+async function createGroup(ctx, data) {
+  const name = textField(data, "name", 2, 60, "Group name");
+  const description = textField(data, "description", 0, 500, "Description");
+  const isPrivate = data.is_private === true ? 1 : 0;
+  const code = inviteCode(), uid = ctx.user.id;
+  // One batch: the group and its owner's membership appear together or not at all.
+  await ctx.db.batch([
+    ctx.db.prepare("INSERT INTO groups (name, description, owner_id, is_private, invite_code, created) VALUES (?, ?, ?, ?, ?, ?)")
+      .bind(name, description, uid, isPrivate, code, now()),
+    ctx.db.prepare("INSERT INTO group_members (group_id, user_id, joined) SELECT id, ?, ? FROM groups WHERE invite_code = ?")
+      .bind(uid, now(), code),
+  ]);
+  const g = await ctx.db.prepare("SELECT id FROM groups WHERE invite_code = ?").bind(code).first();
+  return {id: g.id};
+}
+
+async function groupDetail(ctx, id) {
+  const g = await getGroup(ctx, id), uid = uidOf(ctx);
+  const [mk, mem] = await ctx.db.batch([
+    ctx.db.prepare(MARKET_SELECT + " WHERE m.group_id = ? ORDER BY m.status = 'open' DESC, m.created DESC").bind(id),
+    ctx.db.prepare("SELECT user_id FROM group_members WHERE group_id = ?").bind(id),
+  ]);
+  const ids = new Set(mem.results.map(r => r.user_id));
+  return {
+    group: groupJson(g, uid),
+    markets: mk.results.map(marketJson),
+    leaderboard: (await ranking(ctx.db)).filter(r => ids.has(r.id)),
+    start_balance: START_BALANCE,
+  };
+}
+
+const addMember = (ctx, groupId) => ctx.db.prepare(
+  "INSERT OR IGNORE INTO group_members (group_id, user_id, joined) VALUES (?, ?, ?)").bind(groupId, ctx.user.id, now()).run();
+
+// Public groups: anyone with an account can join. Private groups need the invite link.
+async function joinGroup(ctx, id) {
+  const g = await getGroup(ctx, id);
+  if (g.is_private && !g.is_member) throw new ApiError(403, "This group is invite-only.");
+  await addMember(ctx, id);
+  return {id};
+}
+
+async function invitePreview(ctx, code) {
+  const g = await ctx.db.prepare(GROUP_SELECT + " WHERE g.invite_code = ?").bind(uidOf(ctx), code).first();
+  if (!g) throw new ApiError(404, "That invite link doesn't work.");
+  return {group: {id: g.id, name: g.name, description: g.description, owner: g.owner,
+                  members: g.members, is_private: !!g.is_private, is_member: !!g.is_member}};
+}
+
+async function acceptInvite(ctx, code) {
+  const g = await ctx.db.prepare("SELECT id FROM groups WHERE invite_code = ?").bind(code).first();
+  if (!g) throw new ApiError(404, "That invite link doesn't work.");
+  await addMember(ctx, g.id);
+  return {id: g.id};
+}
+
+async function leaveGroup(ctx, id) {
+  const g = await getGroup(ctx, id);
+  if (g.owner_id === ctx.user.id) throw new ApiError(400, "You own this group, so you can't leave it.");
+  await ctx.db.prepare("DELETE FROM group_members WHERE group_id = ? AND user_id = ?").bind(id, ctx.user.id).run();
+  return {ok: true};
 }
 
 // Who may call a route: anyone (reading is public), someone signed in with a CMU email,
@@ -342,6 +467,13 @@ const ROUTES = [ // method, path pattern, handler, who
   ["POST", /^\/api\/markets\/(\d+)\/resolve$/, resolve, ACCOUNT],
   ["GET", /^\/api\/portfolio$/, portfolio, ACCOUNT],
   ["GET", /^\/api\/leaderboard$/, leaderboard, PUBLIC],
+  ["GET", /^\/api\/groups$/, listGroups, PUBLIC],
+  ["POST", /^\/api\/groups$/, createGroup, ACCOUNT],
+  ["GET", /^\/api\/groups\/(\d+)$/, groupDetail, PUBLIC],
+  ["POST", /^\/api\/groups\/(\d+)\/join$/, joinGroup, ACCOUNT],
+  ["POST", /^\/api\/groups\/(\d+)\/leave$/, leaveGroup, ACCOUNT],
+  ["GET", /^\/api\/invites\/([a-z]{16})$/, invitePreview, PUBLIC],
+  ["POST", /^\/api\/invites\/([a-z]{16})\/join$/, acceptInvite, ACCOUNT],
 ];
 
 async function handle(request, env) {
@@ -383,8 +515,8 @@ async function handle(request, env) {
     if (ctx.email) ctx.user = await ctx.db.prepare("SELECT * FROM users WHERE email = ?").bind(ctx.email).first();
     if (route[3] === ACCOUNT && !ctx.user) throw new ApiError(403, "Pick a display name first.");
 
-    const args = match.slice(1).map(Number);
-    if (!args.every(Number.isSafeInteger)) throw new ApiError(404, "Not found.");
+    const args = match.slice(1).map(a => /^\d+$/.test(a) ? Number(a) : a); // ids are numbers, invite codes are letters
+    if (!args.every(a => typeof a === "string" || Number.isSafeInteger(a))) throw new ApiError(404, "Not found.");
     return json(200, await route[2](ctx, ...args, data));
   } catch (e) {
     if (e instanceof ApiError) return json(e.code, {error: e.message});

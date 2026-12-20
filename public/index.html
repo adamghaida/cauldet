@@ -75,6 +75,7 @@
   label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 2px; }
   input, textarea { font: inherit; width: 100%; padding: 10px 0; border: 0; border-bottom: 1px solid var(--ink); border-radius: 0; background: transparent; color: var(--ink); }
   textarea { border: 1px solid var(--ink); padding: 10px 12px; margin-top: 6px; }
+  select { font: inherit; width: 100%; padding: 10px 0; border: 0; border-bottom: 1px solid var(--ink); border-radius: 0; background: transparent; color: var(--ink); }
   input:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 1px 0 var(--accent); }
   input::placeholder, textarea::placeholder { color: #8a8a8a; }
   .field { margin-bottom: 20px; }
@@ -119,7 +120,7 @@ function h(tag, attrs, ...kids) {
     else if (k === "class") el.className = v;
     else el.setAttribute(k, v === true ? "" : v);
   }
-  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
+  for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) el.append(kid);
   return el;
 }
 const svgEl = (tag, attrs, ...kids) => {
@@ -168,7 +169,7 @@ function renderBar() {
   const link = (href, text) => h("a", {href: "#" + href, class: route === href ? "on" : ""}, text);
   document.getElementById("bar").replaceChildren(
     h("a", {href: "#/", class: "logo"}, "cauldet"),
-    h("nav", null, link("/", "Markets"), link("/leaderboard", "Leaderboard"),
+    h("nav", null, link("/", "Markets"), link("/groups", "Groups"), link("/leaderboard", "Leaderboard"),
       user && link("/portfolio", "Portfolio"), user && link("/new", "New market")),
     user
       ? h("div", {class: "who"}, h("span", {class: "bal"}, cr(user.balance) + " cr"),
@@ -178,24 +179,45 @@ function renderBar() {
 }
 
 // ---- views ----
-async function marketsView() {
-  const {markets} = await api("/markets");
-  const card = m => h("a", {href: "#/m/" + m.id, class: "card mkt"},
+// One market row. `inGroup` leaves the group's name off when the page is already that group's.
+function marketCard(m, inGroup) {
+  return h("a", {href: "#/m/" + m.id, class: "card mkt"},
     h("div", {class: "q"}, m.question),
     h("div", {class: "row"},
       h("div", {class: "pct"}, pct(m.p_yes), h("small", null, "chance")), statusTag(m)),
     h("div", {class: "meter"}, h("i", {style: "width:" + m.p_yes * 100 + "%"})),
-    h("div", {class: "meta"}, cr(m.volume) + " cr volume · " + m.traders + " trader" + (m.traders === 1 ? "" : "s") +
+    h("div", {class: "meta"}, (m.group && !inGroup ? m.group.name + " · " : "") +
+      cr(m.volume) + " cr volume · " + m.traders + " trader" + (m.traders === 1 ? "" : "s") +
       (m.status === "open" ? " · closes " + when(m.closes_at) : "")));
+}
+
+function marketList(markets, emptyText, inGroup) {
   const open = markets.filter(m => m.status === "open"), done = markets.filter(m => m.status !== "open");
+  return [
+    open.length ? h("div", {class: "grid"}, open.map(m => marketCard(m, inGroup))) : h("div", {class: "card empty"}, emptyText),
+    done.length ? [h("h2", {style: "margin:36px 0 12px"}, "Resolved"), h("div", {class: "grid"}, done.map(m => marketCard(m, inGroup)))] : null];
+}
+
+function rankTable(rows, startBalance) {
+  return h("table", null,
+    h("tr", null, h("th", null, "#"), h("th", null, "Trader"), h("th", {class: "num"}, "Net worth"), h("th", {class: "num"}, "Profit")),
+    rows.map((r, i) => {
+      const profit = r.net_worth - startBalance;
+      return h("tr", {style: user && r.id === user.id ? "font-weight:700" : ""},
+        h("td", null, i + 1), h("td", null, r.name),
+        h("td", {class: "num"}, cr(r.net_worth) + " cr"),
+        h("td", {class: "num " + (profit > 0.5 ? "up" : profit < -0.5 ? "down" : "")}, (profit > 0.5 ? "+" : "") + cr(profit)));
+    }));
+}
+
+async function marketsView() {
+  const {markets} = await api("/markets");
   return h("div", null,
     h("div", {class: "head"},
       h("div", null, h("h1", null, "Markets"),
         h("p", {class: "sub", style: "margin:0"}, "Call what happens on campus. Played with in-game credits; everyone starts with 1,000.")),
       user && h("a", {href: "#/new", class: "btn primary"}, "New market")),
-    open.length ? h("div", {class: "grid"}, open.map(card))
-      : h("div", {class: "card empty"}, "No open markets yet. " + (user ? "Create the first one." : "Sign in with a CMU email to create the first one.")),
-    done.length ? [h("h2", {style: "margin:36px 0 12px"}, "Resolved"), h("div", {class: "grid"}, done.map(card))] : null);
+    marketList(markets, "No open markets yet. " + (user ? "Create the first one." : "Sign in with a CMU email to create the first one.")));
 }
 
 function chart(history) {
@@ -219,7 +241,7 @@ function chart(history) {
 }
 
 async function marketView(id) {
-  const {market: m, history, trades, position} = await api("/markets/" + id);
+  const {market: m, history, trades, position, can_resolve} = await api("/markets/" + id);
   const tradable = m.status === "open" && !isClosed(m);
   const state = {action: "buy", side: "yes"};
   const panel = h("div", {class: "card"});
@@ -228,7 +250,7 @@ async function marketView(id) {
     if (!tradable) {
       panel.replaceChildren(h("h2", null, "Trading closed"),
         h("p", {class: "meta"}, m.status === "resolved" ? "This market resolved " + m.outcome.toUpperCase() + ". Winning shares paid 1 credit each."
-          : "Waiting for the admin to resolve this market."));
+          : "Waiting for this market to be resolved."));
       return;
     }
     if (!user) {
@@ -285,8 +307,8 @@ async function marketView(id) {
   }
   drawPanel();
 
-  const resolveCard = user && user.is_admin && m.status === "open" && h("div", {class: "card"},
-    h("h2", null, "Resolve (admin)"),
+  const resolveCard = can_resolve && m.status === "open" && h("div", {class: "card"},
+    h("h2", null, "Resolve"),
     h("p", {class: "meta", style: "margin-top:0"}, "Pays out every winning share and ends trading. This can't be undone."),
     h("div", {class: "seg", style: "margin:0"}, ["yes", "no"].map(o =>
       h("button", {onclick: async () => {
@@ -297,7 +319,8 @@ async function marketView(id) {
 
   return h("div", null,
     h("h1", {class: "q"}, m.question),
-    h("p", {class: "sub"}, "By " + m.creator + " · " + cr(m.volume) + " cr volume · " +
+    h("p", {class: "sub"}, m.group && [h("a", {href: "#/g/" + m.group.id, style: "text-decoration:underline;text-underline-offset:3px"}, m.group.name), " · "],
+      "By " + m.creator + " · " + cr(m.volume) + " cr volume · " +
       (m.status === "open" ? (isClosed(m) ? "closed " : "closes ") + when(m.closes_at) : "resolved")),
     h("div", {class: "two"},
       h("div", {class: "stack"},
@@ -332,7 +355,11 @@ function joinView() {
   const err = h("div", {class: "err"});
   return h("div", {class: "card narrow"}, h("form", {onsubmit: async e => {
     e.preventDefault();
-    try { user = (await api("/join", {name: name.value})).user; location.hash = "#/"; }
+    try { // someone who arrived by invite link goes back to it once they have a name
+      user = (await api("/join", {name: name.value})).user;
+      const back = sessionStorage.getItem("afterJoin"); sessionStorage.removeItem("afterJoin");
+      location.hash = "#" + (back || "/");
+    }
     catch (ex) { err.textContent = ex.message; }
   }},
     h("h1", {style: "margin-bottom:6px"}, "Join Cauldet"),
@@ -342,8 +369,11 @@ function joinView() {
     err));
 }
 
-function newMarketView() {
+async function newMarketView(groupId) {
   if (!user) { location.replace(signInHref()); return h("div"); }
+  const mine = (await api("/groups")).groups.filter(g => g.is_member);
+  const where = h("select", null, h("option", {value: ""}, "Everyone (campus-wide)"),
+    mine.map(g => h("option", {value: g.id, selected: String(g.id) === groupId}, g.name + (g.is_private ? " (private)" : ""))));
   const q = h("input", {type: "text", placeholder: "Will the dining hall reopen before spring break?"});
   const d = h("textarea", {rows: "4", maxlength: "2000", placeholder: "Exactly what counts as YES, and what source settles it."});
   const def = new Date(Date.now() + 14 * 864e5 - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
@@ -351,15 +381,17 @@ function newMarketView() {
   const err = h("div", {class: "err"});
   return h("div", {class: "wide"},
     h("h1", null, "New market"),
-    h("p", {class: "sub"}, "Ask a yes/no question with a clear answer by a clear date. The admin resolves it."),
+    h("p", {class: "sub"}, "Ask a yes/no question with a clear answer by a clear date. The admin resolves it; in a group, the group's owner can too."),
     h("form", {class: "card", onsubmit: async e => {
       e.preventDefault();
       try {
-        const {id} = await api("/markets", {question: q.value, description: d.value, closes_at: new Date(c.value).getTime() / 1000});
+        const {id} = await api("/markets", {question: q.value, description: d.value, closes_at: new Date(c.value).getTime() / 1000,
+          group_id: where.value ? Number(where.value) : null});
         location.hash = "#/m/" + id;
       } catch (ex) { err.textContent = ex.message; }
     }},
       field("Question", q), field("Resolution criteria", d), field("Trading closes", c),
+      mine.length ? field("Who it's for", where, "Markets in a private group are visible to its members only.") : null,
       h("button", {class: "primary"}, "Create market"), err));
 }
 
@@ -389,15 +421,92 @@ async function leaderboardView() {
   return h("div", {class: "wide"},
     h("h1", null, "Leaderboard"),
     h("p", {class: "sub"}, "Net worth is cash plus open positions at current prices."),
-    h("div", {class: "card"}, h("table", null,
-      h("tr", null, h("th", null, "#"), h("th", null, "Trader"), h("th", {class: "num"}, "Net worth"), h("th", {class: "num"}, "Profit")),
-      leaderboard.map((r, i) => {
-        const profit = r.net_worth - start_balance;
-        return h("tr", {style: user && r.id === user.id ? "font-weight:700" : ""},
-          h("td", null, i + 1), h("td", null, r.name),
-          h("td", {class: "num"}, cr(r.net_worth) + " cr"),
-          h("td", {class: "num " + (profit > 0.5 ? "up" : profit < -0.5 ? "down" : "")}, (profit > 0.5 ? "+" : "") + cr(profit)));
-      }))));
+    h("div", {class: "card"}, rankTable(leaderboard, start_balance)));
+}
+
+// ---- groups ----
+async function groupsView() {
+  const {groups} = await api("/groups");
+  const row = g => h("a", {href: "#/g/" + g.id, class: "card mkt"},
+    h("div", {class: "q"}, g.name),
+    h("div", {class: "row"}, g.is_member && h("span", {class: "tag yes"}, "Member"), g.is_private && h("span", {class: "tag"}, "Private")),
+    h("div", {class: "meta", style: "grid-area:m"}, g.description),
+    h("div", {class: "meta"}, g.members + " member" + (g.members === 1 ? "" : "s") + " · " +
+      g.markets + " market" + (g.markets === 1 ? "" : "s") + " · run by " + g.owner));
+  return h("div", null,
+    h("div", {class: "head"},
+      h("div", null, h("h1", null, "Groups"),
+        h("p", {class: "sub", style: "margin:0"}, "A group has its own markets and its own leaderboard. Anyone can start one.")),
+      user && h("a", {href: "#/groups/new", class: "btn primary"}, "New group")),
+    groups.length ? h("div", {class: "grid"}, groups.map(row))
+      : h("div", {class: "card empty"}, "No groups yet. " + (user ? "Start the first one." : "Sign in with a CMU email to start one.")));
+}
+
+function newGroupView() {
+  if (!user) { location.replace(signInHref()); return h("div"); }
+  const name = h("input", {type: "text", maxlength: "60", placeholder: "CS 15-122 section B"});
+  const desc = h("textarea", {rows: "3", maxlength: "500", placeholder: "What this group is for."});
+  const priv = h("input", {type: "checkbox", style: "width:auto;margin:0 8px 0 0"});
+  const err = h("div", {class: "err"});
+  return h("div", {class: "wide"},
+    h("h1", null, "New group"),
+    h("p", {class: "sub"}, "You'll get an invite link to share. You can resolve the markets in your own group."),
+    h("form", {class: "card", onsubmit: async e => {
+      e.preventDefault();
+      try {
+        const {id} = await api("/groups", {name: name.value, description: desc.value, is_private: priv.checked});
+        location.hash = "#/g/" + id;
+      } catch (ex) { err.textContent = ex.message; }
+    }},
+      field("Group name", name), field("Description (optional)", desc),
+      h("div", {class: "field"},
+        h("label", {style: "display:flex;align-items:center;font-size:15px;color:var(--ink)"}, priv, "Private"),
+        h("div", {class: "hint"}, "Private: only people with the invite link can join, and only members see its markets. Otherwise anyone can see and join it.")),
+      h("button", {class: "primary"}, "Create group"), err));
+}
+
+async function groupView(id) {
+  const {group: g, markets, leaderboard, start_balance} = await api("/groups/" + id);
+  const act = async path => { try { await api(path, {}); render(); } catch (e) { alert(e.message); } };
+  const link = g.invite_code && location.origin + "/#/i/" + g.invite_code;
+  const copy = h("button", {onclick: async () => {
+    try { await navigator.clipboard.writeText(link); copy.textContent = "Copied"; } catch (e) { copy.textContent = "Copy it from the box"; }
+  }}, "Copy link");
+  return h("div", null,
+    h("div", {class: "head"},
+      h("div", null, h("h1", {class: "q"}, g.name),
+        h("p", {class: "sub", style: "margin:0"}, (g.is_private ? "Private group" : "Group") + " · run by " + g.owner + " · " +
+          g.members + " member" + (g.members === 1 ? "" : "s"))),
+      g.is_member ? h("a", {href: "#/new/" + g.id, class: "btn primary"}, "New market")
+        : user ? h("button", {class: "primary", onclick: () => act(`/groups/${id}/join`)}, "Join group")
+        : h("a", {href: signInHref(), class: "btn primary"}, signInText() + " to join")),
+    g.description && h("p", {class: "desc", style: "margin:12px 0 24px;max-width:640px"}, g.description),
+    h("div", {class: "two", style: "margin-top:20px"},
+      h("div", null, marketList(markets, g.is_member ? "No open markets in this group yet. Create the first one." : "No open markets in this group yet.", true)),
+      h("div", {class: "stack"},
+        link && h("div", {class: "card"}, h("h2", null, "Invite link"),
+          h("input", {type: "text", readonly: true, value: link, onfocus: e => e.target.select(), "aria-label": "Invite link"}),
+          h("div", {class: "hint", style: "margin-bottom:12px"}, "Anyone with a CMU email who opens this can join."), copy),
+        h("div", {class: "card"}, h("h2", null, "Members"), rankTable(leaderboard, start_balance)),
+        g.is_member && !g.is_owner && h("div", {class: "card"},
+          h("button", {class: "link", onclick: () => { if (confirm("Leave " + g.name + "?")) act(`/groups/${id}/leave`); }}, "Leave group")))));
+}
+
+async function inviteView(code) {
+  const {group: g} = await api("/invites/" + code);
+  if (g.is_member) { location.replace("#/g/" + g.id); return h("div"); }
+  if (!user) sessionStorage.setItem("afterJoin", "/i/" + code);
+  const err = h("div", {class: "err"});
+  return h("div", {class: "card narrow"},
+    h("p", {class: "meta", style: "margin:0 0 6px"}, "You're invited to join"),
+    h("h1", {style: "margin-bottom:6px"}, g.name),
+    h("p", {class: "sub"}, (g.is_private ? "Private group" : "Group") + " · run by " + g.owner + " · " + g.members + " member" + (g.members === 1 ? "" : "s")),
+    g.description && h("p", {class: "desc"}, g.description),
+    user ? h("button", {class: "primary", style: "width:100%", onclick: async () => {
+        try { const r = await api(`/invites/${code}/join`, {}); location.hash = "#/g/" + r.id; } catch (e) { err.textContent = e.message; }
+      }}, "Join group")
+      : h("a", {href: myEmail ? "#/join" : "/login?next=/i/" + code, class: "btn primary", style: "width:100%"}, myEmail ? "Pick a display name first" : "Sign in with CMU email to join"),
+    err);
 }
 
 // ---- router ----
@@ -409,10 +518,15 @@ async function render() {
   const app = document.getElementById("app");
   let view;
   try {
-    const m = route.match(/^\/m\/(\d+)$/);
-    if (m) view = await marketView(m[1]);
+    const m = route.match(/^\/(m|g|new)\/(\d+)$/), inv = route.match(/^\/i\/([a-z]{16})$/);
+    if (m && m[1] === "m") view = await marketView(m[2]);
+    else if (m && m[1] === "g") view = await groupView(m[2]);
+    else if (m) view = await newMarketView(m[2]);
+    else if (inv) view = await inviteView(inv[1]);
+    else if (route === "/groups") view = await groupsView();
+    else if (route === "/groups/new") view = newGroupView();
     else if (route === "/join") view = joinView();
-    else if (route === "/new") view = newMarketView();
+    else if (route === "/new") view = await newMarketView();
     else if (route === "/portfolio") view = await portfolioView();
     else if (route === "/leaderboard") view = await leaderboardView();
     else view = await marketsView();

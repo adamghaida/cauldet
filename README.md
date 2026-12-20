@@ -23,8 +23,12 @@ Carnegie Mellon University.
 - **Trading.** Prices start at 50% and move as people buy and sell. An
   automated market maker (LMSR) is always the other side of the trade, so a
   market works with two people in it.
+- **Groups.** Anyone can start a group and share its invite link. A group has
+  its own markets and its own leaderboard. A private group's markets are
+  visible to its members only.
 - **Resolution.** The admin resolves each market; every winning share pays one
-  credit. The first person to join is the admin.
+  credit. The first person to join is the admin. A group's owner can also
+  resolve that group's markets.
 - **Portfolio and leaderboard.** Everyone starts with 1,000 credits and is
   ranked by cash plus open positions at current prices.
 
@@ -35,6 +39,7 @@ Carnegie Mellon University.
 | API and market maker (Cloudflare Worker) | `src/worker.js` |
 | Front end, one page of plain JavaScript | `public/index.html` |
 | Database schema (Cloudflare D1, SQLite) | `schema.sql` |
+| Changes for a database made by an older version | `migrations/` |
 | Deploy config | `wrangler.toml` |
 | Public logo for the sign-in screen | `logo/` |
 

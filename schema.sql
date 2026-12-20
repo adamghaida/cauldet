@@ -8,7 +8,8 @@ CREATE TABLE IF NOT EXISTS markets (
     q_yes REAL NOT NULL DEFAULT 0, q_no REAL NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'open', outcome TEXT,
     closes_at REAL NOT NULL, created REAL NOT NULL, resolved_at REAL,
-    version INTEGER NOT NULL DEFAULT 0);
+    version INTEGER NOT NULL DEFAULT 0,
+    group_id INTEGER);  -- NULL = a campus-wide market
 CREATE TABLE IF NOT EXISTS positions (
     user_id INTEGER NOT NULL, market_id INTEGER NOT NULL,
     yes REAL NOT NULL DEFAULT 0 CHECK (yes >= -0.000001),
@@ -19,6 +20,15 @@ CREATE TABLE IF NOT EXISTS trades (
     side TEXT NOT NULL, shares REAL NOT NULL, credits REAL NOT NULL,
     p_yes_after REAL NOT NULL, ts REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS trades_market ON trades (market_id, id);
+-- Groups: anyone can make one. Markets in a private group are visible to its members only.
+CREATE TABLE IF NOT EXISTS groups (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
+    owner_id INTEGER NOT NULL, is_private INTEGER NOT NULL DEFAULT 0,
+    invite_code TEXT UNIQUE NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS group_members (
+    group_id INTEGER NOT NULL, user_id INTEGER NOT NULL, joined REAL NOT NULL,
+    PRIMARY KEY (group_id, user_id));
+CREATE INDEX IF NOT EXISTS group_members_user ON group_members (user_id);
 -- Always empty. Writes insert NULL here when a market changed underneath them,
 -- which fails the NOT NULL constraint and rolls the whole batch back.
 CREATE TABLE IF NOT EXISTS guard (ok INTEGER NOT NULL);

@@ -102,11 +102,11 @@ const signInText = (): string => myEmail ? "Join" : "Sign in";
 // ---- header ----
 function renderBar(): void {
   const route = location.hash.slice(1) || "/";
-  const link = (href: string, text: string) => h("a", {href: "#" + href, class: route === href ? "on" : ""}, text);
+  const link = (href: string, text: string) => h("a", {href: "#" + href, class: route === href ? "on" : "", "aria-current": route === href ? "page" : undefined}, text);
   byId("bar").replaceChildren(...flatten([
     h("a", {href: "#/", class: "logo"}, "cauldet"),
     h("nav", null, link("/", "Markets"), link("/groups", "Groups"), link("/leaderboard", "Leaderboard"),
-      user && link("/portfolio", "Portfolio"), user && link("/new", "New market"),
+      user && link("/portfolio", "Portfolio"),
       user && user.is_admin && link("/admin", "People")),
     user
       ? h("div", {class: "who"}, h("span", {class: "bal"}, cr(user.balance) + " cr"),
@@ -117,11 +117,41 @@ function renderBar(): void {
 
 // ---- views ----
 // One market row. `inGroup` leaves the group's name off when the page is already that group's.
+// Animate the leading and trailing edges independently. CSS retargets from their current positions.
+function segmented(label: string, labels: string[], change: (index: number) => void): HTMLElement {
+  const indicator = h("span", {class: "indicator", "aria-hidden": "true"});
+  const buttons = labels.map((text, index) => h("button", {type: "button", "aria-pressed": String(index === 0),
+    onclick: () => { select(index, true); change(index); }}, text));
+  const group = h("div", {class: "tabs", role: "group", "aria-label": label}, indicator, buttons);
+  let selected = 0;
+  function select(next: number, animate = false) {
+    const button = buttons[next]!;
+    buttons[selected]!.setAttribute("aria-pressed", "false");
+    button.setAttribute("aria-pressed", "true");
+    if (CSS.supports("clip-path", "inset(0 round 7px)") && "registerProperty" in CSS) {
+      const width = group.scrollWidth;
+      const left = button.offsetLeft;
+      const right = width - left - button.offsetWidth;
+      indicator.style.width = width + "px";
+      indicator.style.transition = animate
+        ? `--edge-left var(--move) var(--ease-out) ${next > selected ? 38 : 0}ms, --edge-right var(--move) var(--ease-out) ${next < selected ? 38 : 0}ms`
+        : "none";
+      indicator.style.setProperty("--edge-left", left + "px");
+      indicator.style.setProperty("--edge-right", right + "px");
+      group.dataset.indicator = "";
+    }
+    selected = next;
+  }
+  const observer = new ResizeObserver(() => select(selected));
+  observer.observe(group);
+  return group;
+}
+
 function marketCard(m: Market, inGroup = false): HTMLElement {
   return h("a", {href: "#/m/" + m.id, class: "card mkt"},
     h("div", {class: "q"}, m.question),
     h("div", {class: "row"},
-      h("div", {class: "pct"}, pct(m.p_yes), h("small", null, "chance")), statusTag(m)),
+      h("div", {class: "pct"}, pct(m.p_yes), h("small", null, "YES")), h("span", {class: "tag no"}, pct(1 - m.p_yes) + " NO"), statusTag(m)),
     h("div", {class: "meter"}, h("i", {style: "width:" + m.p_yes * 100 + "%"})),
     h("div", {class: "meta"}, (m.group && !inGroup ? m.group.name + " · " : "") +
       cr(m.volume) + " cr volume · " + m.traders + " trader" + (m.traders === 1 ? "" : "s") +
@@ -149,12 +179,28 @@ function rankTable(rows: Ranked[], startBalance: number): HTMLElement {
 
 async function marketsView(): Promise<HTMLElement> {
   const {markets} = await api<{markets: Market[]}>("/markets");
+  const search = h("input", {type: "search", placeholder: "Search markets", "aria-label": "Search markets"});
+  const sort = h("select", {"aria-label": "Sort markets"}, h("option", {value: "new"}, "Newest"),
+    h("option", {value: "volume"}, "Most traded"), h("option", {value: "close"}, "Closing soon"));
+  const list = h("div", {"aria-live": "polite"});
+  let selected = 0;
+  function update() {
+    const query = search.value.trim().toLocaleLowerCase();
+    const rows = markets.filter(m => (!selected || selected === (m.status === "resolved" ? 3 : isClosed(m) ? 2 : 1))
+      && [m.question, m.description, m.group?.name].some(value => value?.toLocaleLowerCase().includes(query)));
+    rows.sort((a, b) => sort.value === "volume" ? b.volume - a.volume
+      : sort.value === "close" ? a.closes_at - b.closes_at : b.created - a.created);
+    list.replaceChildren(rows.length ? h("div", {class: "grid"}, rows.map(m => marketCard(m)))
+      : h("div", {class: "card empty"}, markets.length ? "No markets match your filters." : "No markets have opened yet."));
+  }
+  search.addEventListener("input", update);
+  sort.addEventListener("change", update);
+  update();
   return h("div", null,
-    h("div", {class: "head"},
-      h("div", null, h("h1", null, "Markets"),
-        h("p", {class: "sub", style: "margin:0"}, "Call what happens on campus. Played with in-game credits; everyone starts with 1,000.")),
+    h("div", {class: "head"}, h("h1", null, "Markets"),
       user && h("a", {href: "#/new", class: "btn primary"}, "New market")),
-    marketList(markets, "No open markets yet. " + (user ? "Create the first one." : "Sign in with a CMU email to create the first one.")));
+    h("div", {class: "filters"}, search, sort, segmented("Market status", ["All", "Open", "Closed", "Resolved"], index => { selected = index; update(); })),
+    list);
 }
 
 function chart(history: PricePoint[]): SVGElement {
@@ -168,11 +214,11 @@ function chart(history: PricePoint[]): SVGElement {
   for (const pt of pts.slice(1)) d += " H" + x(pt.ts) + " V" + y(pt.p);
   const svg = svgEl("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%", role: "img", "aria-label": "YES price over time"});
   for (const g of [0, 0.25, 0.5, 0.75, 1]) {
-    svg.append(svgEl("line", {x1: L, x2: W - R, y1: y(g), y2: y(g), stroke: "#e4e4e4", "stroke-dasharray": g === 0.5 ? "" : "3 4"}));
+    svg.append(svgEl("line", {x1: L, x2: W - R, y1: y(g), y2: y(g), stroke: "var(--line)", "stroke-dasharray": g === 0.5 ? "" : "3 4"}));
     svg.append(svgEl("text", {x: L - 6, y: y(g) + 4, "text-anchor": "end"}, g * 100 + "%"));
   }
-  svg.append(svgEl("path", {d, fill: "none", stroke: "#c41230", "stroke-width": 1.5, "stroke-linejoin": "round"}));
-  svg.append(svgEl("circle", {cx: x(last.ts), cy: y(last.p), r: 3.5, fill: "#c41230"}));
+  svg.append(svgEl("path", {d, fill: "none", stroke: "var(--accent)", "stroke-width": 1.5, "stroke-linejoin": "round"}));
+  svg.append(svgEl("circle", {cx: x(last.ts), cy: y(last.p), r: 3.5, fill: "var(--accent)"}));
   svg.append(svgEl("text", {x: L, y: H - 5}, when(t0)));
   svg.append(svgEl("text", {x: W - R, y: H - 5, "text-anchor": "end"}, "now"));
   return svg;
@@ -184,17 +230,22 @@ async function marketView(id: string): Promise<HTMLElement> {
   document.title = m.question + " · Cauldet";
   const tradable = m.status === "open" && !isClosed(m);
   const state: {action: "buy" | "sell"; side: Side} = {action: "buy", side: "yes"};
-  const panel = h("div", {class: "card"});
+  const controls = h("div");
+  const actions = segmented("Trade action", ["Buy", "Sell"], index => {
+    state.action = index === 0 ? "buy" : "sell";
+    drawPanel();
+  });
+  const panel = h("div", {class: "card"}, tradable && user && actions, controls);
 
   function drawPanel(): void {
     if (!tradable) {
-      panel.replaceChildren(h("h2", null, "Trading closed"),
+      controls.replaceChildren(h("h2", null, "Trading closed"),
         h("p", {class: "meta"}, m.status === "resolved" ? "This market resolved " + OUTCOME(m) + ". Winning shares paid 1 credit each."
           : "Waiting for this market to be resolved."));
       return;
     }
     if (!user) {
-      panel.replaceChildren(h("h2", null, "Trade"),
+      controls.replaceChildren(h("h2", null, "Trade"),
         h("p", {class: "meta"}, myEmail ? "Pick a display name to start trading." : "Anyone can watch. Trading needs a CMU email."),
         h("a", {href: signInHref(), class: "btn primary"}, signInText()));
       return;
@@ -203,7 +254,7 @@ async function marketView(id: string): Promise<HTMLElement> {
     const held = position[state.side];
     const input = h("input", {type: "number", min: "0", step: "any", inputmode: "decimal",
       placeholder: state.action === "buy" ? "Credits to spend" : "Shares to sell"});
-    const preview = h("div", {class: "preview"}), err = h("div", {class: "err"});
+    const preview = h("div", {class: "preview", role: "status"}), err = h("div", {class: "err", role: "status"});
     const go = h("button", {class: "primary", style: "width:100%"}, state.action === "buy" ? "Buy " : "Sell ", state.side.toUpperCase());
     const [qs, qo] = state.side === "yes" ? [m.q_yes, m.q_no] : [m.q_no, m.q_yes];
     // The most a buy can spend before this side hits 99%; a bigger buy fills that far (the server does the same).
@@ -243,14 +294,11 @@ async function marketView(id: string): Promise<HTMLElement> {
     };
     go.addEventListener("click", submit);
     input.addEventListener("keydown", e => { if (e.key === "Enter") submit(); });
-    panel.replaceChildren(
-      h("div", {class: "tabs"},
-        h("button", {class: state.action === "buy" ? "on" : "", onclick: () => set({action: "buy"})}, "Buy"),
-        h("button", {class: state.action === "sell" ? "on" : "", onclick: () => set({action: "sell"})}, "Sell")),
+    controls.replaceChildren(
       h("div", {class: "seg"},
         h("button", {class: "yes" + (state.side === "yes" ? " on" : ""), onclick: () => set({side: "yes"})}, "YES " + Math.round(m.p_yes * 100) + "%"),
         h("button", {class: "no" + (state.side === "no" ? " on" : ""), onclick: () => set({side: "no"})}, "NO " + Math.round((1 - m.p_yes) * 100) + "%")),
-      input,
+      field(state.action === "buy" ? "Credits to spend" : "Shares to sell", input),
       h("div", {class: "hint"}, state.action === "buy"
         ? ["Balance: " + cr(me.balance) + " cr. ", fits >= 1 && me.balance >= 1 && h("button", {class: "link",
             onclick: () => { input.value = String(Math.floor(Math.min(me.balance, fits) * 100) / 100); update(); }}, "Max")]
@@ -283,7 +331,7 @@ async function marketView(id: string): Promise<HTMLElement> {
     h("p", {class: "sub"}, m.group && [h("a", {href: "#/g/" + m.group.id, style: "text-decoration:underline;text-underline-offset:3px"}, m.group.name), " · "],
       "By " + m.creator + " · " + cr(m.volume) + " cr volume · " +
       (m.status === "open" ? (isClosed(m) ? "closed " : "closes ") + when(m.closes_at) : "resolved"), " · ", share),
-    h("div", {class: "two"},
+    h("div", {class: "two detail"},
       h("div", {class: "stack"},
         h("div", {class: "card"},
           h("div", {class: "pctrow", style: "display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:10px"},
@@ -557,7 +605,14 @@ async function render(): Promise<void> {
 
 // Shared links look like /m/3; the page itself routes on the part after "#".
 if (/^\/(m|g|i)\//.test(location.pathname)) history.replaceState(null, "", "/#" + location.pathname);
-window.addEventListener("hashchange", render);
+document.querySelector(".skip")?.addEventListener("click", event => {
+  event.preventDefault();
+  byId("app").focus();
+});
+window.addEventListener("hashchange", () => {
+  byId("app").replaceChildren(h("p", {class: "empty", role: "status"}, "Loading…"));
+  void render().then(() => { byId("app").focus({preventScroll: true}); window.scrollTo(0, 0); });
+});
 (async () => {
   try { const r = await api<{user: User | null; email: string | null}>("/me"); user = r.user; myEmail = r.email; } catch (e) {}
   render();

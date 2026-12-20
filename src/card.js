@@ -143,7 +143,8 @@ async function png(px) {
   ]);
 }
 
-// card: {question, p (chance of YES, 0-1), outcome ("yes"/"no" once resolved)}, or {} for the site's own card.
+// card: {question, p (chance of YES, 0-1), outcome ("yes"/"no" once resolved), when ("Closes Jan 1, 2027")},
+// or {} for the site's own card.
 export async function cardPng(card) {
   const px = new Uint8Array(W * H); // all WHITE
   const M = 80;
@@ -168,6 +169,10 @@ export async function cardPng(card) {
     : card.p < 0.01 ? "<1%" : card.p > 0.99 ? ">99%" : Math.round(card.p * 100) + "%";
   text(px, big, M, 366, 24, card.outcome ? INK : RED);
   text(px, card.outcome ? "RESOLVED" : "CHANCE OF YES", M + textWidth(big, 24) + 44, 499, 5, MUTED);
+  if (card.when) { // the deadline, right-aligned above the meter
+    const when = card.when.toUpperCase();
+    text(px, when, W - M - textWidth(when, 4), 506, 4, INK);
+  }
 
   const full = W - 2 * M, share = card.outcome ? (card.outcome === "yes" ? 1 : 0) : card.p;
   rect(px, M, 572, full, 10, LINE);

@@ -35,6 +35,14 @@ function sharesForCredits(b, qSide, qOther, credits) {
 
 const now = () => Date.now() / 1000;
 
+// Dates in emails and link previews are written out on the server, so they need a fixed time zone.
+const TIME_ZONE = "Asia/Qatar";
+const dateText = ts => new Date(ts * 1000).toLocaleDateString("en-US", {month: "short", day: "numeric", year: "numeric", timeZone: TIME_ZONE});
+
+// "Closes Jan 1, 2027", "Closed Jan 1, 2027" or "Resolved Dec 20, 2026".
+const deadlineText = m => m.status === "resolved" ? `Resolved ${dateText(m.resolved_at)}`
+  : `${m.closes_at <= now() ? "Closed" : "Closes"} ${dateText(m.closes_at)}`;
+
 // ---- identity: verify the token Cloudflare Access attaches to every request ----
 
 const b64url = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
@@ -428,7 +436,7 @@ async function notifyNewMarket(env, db, id) {
        WHERE gm.group_id = ?1 AND u.notify = 1 AND u.unsub_token IS NOT NULL AND u.id != ?2`
     : `SELECT u.email, u.unsub_token FROM users u
        WHERE ?1 IS NULL AND u.notify = 1 AND u.unsub_token IS NOT NULL AND u.id != ?2`).bind(m.group_id, m.creator_id).all();
-  const lines = [`${m.creator} opened a new market${m.group_id ? ` in ${m.group_name}` : ""}. It starts at 50%.`];
+  const lines = [`${m.creator} opened a new market${m.group_id ? ` in ${m.group_name}` : ""}. It starts at 50% and trading closes ${dateText(m.closes_at)}.`];
   if (m.description) lines.push(oneLine(m.description).slice(0, 300));
   const out = await sendEmails(env, results.map(u => ({
     to: u.email, token: u.unsub_token, subject: `New market: ${m.question}`,
@@ -731,7 +739,8 @@ async function previewFor(env, path) {
     const mk = await publicMarket(env.DB, Number(m[2]));
     if (!mk) return null;
     const odds = mk.status === "resolved" ? `Resolved ${mk.outcome.toUpperCase()}` : `${chance(priceYes(mk.b, mk.q_yes, mk.q_no))} chance of YES`;
-    return {title: mk.question, description: `${odds} · ${mk.traders} trader${mk.traders === 1 ? "" : "s"} · Cauldet, the CMU prediction market`,
+    const when = mk.status === "resolved" ? "" : ` · ${deadlineText(mk)}`;
+    return {title: mk.question, description: `${odds}${when} · ${mk.traders} trader${mk.traders === 1 ? "" : "s"} · Cauldet, the CMU prediction market`,
             image: `/og/m/${mk.id}.png`};
   }
   if (m) {
@@ -783,6 +792,7 @@ function cardHtml(card) {
   .row { margin-top: auto; display: flex; align-items: baseline; gap: 24px; }
   .big { font-size: 190px; line-height: 0.85; font-weight: 300; letter-spacing: -0.05em; }
   .label { font-size: 28px; color: #5c5c5c; }
+  .when { margin-left: auto; font-size: 28px; font-weight: 500; white-space: nowrap; }
   .meter { margin-top: 36px; height: 4px; background: #e4e4e4; }
   .meter i { display: block; height: 100%; background: #c41230; }
   .home { margin-top: auto; font-size: 150px; line-height: 0.95; font-weight: 500; letter-spacing: -0.05em; }
@@ -794,7 +804,7 @@ function cardHtml(card) {
   const share = card.outcome ? (card.outcome === "yes" ? 1 : 0) : card.p;
   return head + `<div class="q${card.question.length > 90 ? " long" : ""}">${esc(card.question)}</div>
 <div class="row"><div class="big">${esc(card.outcome ? card.outcome.toUpperCase() : chance(card.p))}</div>
-<div class="label">${card.outcome ? "resolved" : "chance of YES"}</div></div>
+<div class="label">${card.outcome ? "resolved" : "chance of YES"}</div><div class="when">${esc(card.when)}</div></div>
 <div class="meter"><i style="width:${(share * 100).toFixed(1)}%"></i></div></body></html>`;
 }
 
@@ -803,8 +813,9 @@ async function cardFor(env, id) {
   if (id === 0) return {card: {}, sig: "home-2"};
   const mk = await publicMarket(env.DB, id);
   if (!mk) return null;
-  const card = {question: mk.question, p: priceYes(mk.b, mk.q_yes, mk.q_no), outcome: mk.status === "resolved" ? mk.outcome : null};
-  return {card, sig: JSON.stringify([2, card.question, card.outcome || chance(card.p)])};
+  const card = {question: mk.question, p: priceYes(mk.b, mk.q_yes, mk.q_no), outcome: mk.status === "resolved" ? mk.outcome : null,
+                when: deadlineText(mk)};
+  return {card, sig: JSON.stringify([3, card.question, card.outcome || chance(card.p), card.when])};
 }
 
 // Photographs the card with the hosted browser and keeps the picture. Throws if the browser

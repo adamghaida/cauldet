@@ -5,6 +5,7 @@
 
 const START_BALANCE = 1000;   // credits every new account gets
 const LIQUIDITY = 100;        // LMSR "b": higher = prices move less per credit
+const PRICE_FLOOR = 0.01;     // a buy can't push the chance of YES below 1% or above 99%
 
 class ApiError extends Error {
   constructor(code, message) { super(message); this.code = code; }
@@ -282,6 +283,11 @@ async function trade(ctx, id, data) {
     qSide += deltaShares;
     const [qYes, qNo] = side === "yes" ? [qSide, qOther] : [qOther, qSide];
     const pAfter = priceYes(m.b, qYes, qNo);
+    // Markets are thin, so without this one person can slam a price to 0% or 100% with a single buy.
+    // Selling is always allowed, so nobody gets stuck in a position.
+    if (action === "buy" && (side === "yes" ? pAfter > 1 - PRICE_FLOOR : pAfter < PRICE_FLOOR)) {
+      throw new ApiError(400, `That would push the chance of YES ${side === "yes" ? "above 99%" : "below 1%"}. Try a smaller amount.`);
+    }
 
     // One atomic batch: it all applies, or (stale market / not enough funds) none of it does.
     await db.batch([

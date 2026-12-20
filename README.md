@@ -69,6 +69,8 @@ npm run db:local
 npm run dev
 ```
 
+Then `npm test` runs the whole thing end to end on a throwaway database.
+
 `.dev.vars` sets `DEV_EMAIL`, which stands in for the Cloudflare Access sign-in
 on your machine. To act as someone else in a test, send an `X-Dev-Email`
 header (`anon` for a signed-out visitor). Never set `DEV_EMAIL` on a deployed Worker.
@@ -95,6 +97,12 @@ header (`anon` for a signed-out visitor). Never set `DEV_EMAIL` on a deployed Wo
 Until `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` are set, nobody can sign in, so
 the site is read-only. The values in this repository belong to the original deployment; they
 are identifiers, not secrets, but they will not work for yours.
+
+## Contributing
+
+Pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers running it
+locally, the test (`npm test`), and what makes a change easy to merge. Report
+security problems privately, as [SECURITY.md](SECURITY.md) describes.
 
 ## Licence
 

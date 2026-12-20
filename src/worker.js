@@ -258,7 +258,7 @@ async function createMarket(ctx, data) {
     "INSERT INTO markets (question, description, creator_id, b, closes_at, created, group_id) VALUES (?, ?, ?, ?, ?, ?, ?)")
     .bind(question, description, ctx.user.id, LIQUIDITY, closesAt, now(), groupId).run();
   ctx.later(notifyNewMarket(ctx.env, ctx.db, res.meta.last_row_id));
-  ctx.later(prepareCard(ctx.env, res.meta.last_row_id));
+  if (!ctx.env.DEV_EMAIL) ctx.later(prepareCard(ctx.env, res.meta.last_row_id)); // not in local development: it starts a browser
   return {id: res.meta.last_row_id};
 }
 

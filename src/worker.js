@@ -1,0 +1,388 @@
+// Cauldet: a tiny in-game-credit prediction market on Cloudflare Workers + D1.
+// Identity comes from Cloudflare Access, which sits in front of the site and makes each
+// visitor prove they own a CMU email. There are no passwords here.
+// The first person to join becomes the admin, who resolves markets.
+
+const START_BALANCE = 1000;   // credits every new account gets
+const LIQUIDITY = 100;        // LMSR "b": higher = prices move less per credit
+
+class ApiError extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+
+// ---- market maker (LMSR) ----------------------------------------------------
+
+function lmsrCost(b, q1, q2) {
+  const a = q1 / b, c = q2 / b, m = Math.max(a, c);
+  return b * (m + Math.log(Math.exp(a - m) + Math.exp(c - m)));
+}
+
+function priceYes(b, qYes, qNo) {
+  const x = Math.max(-700, Math.min(700, (qNo - qYes) / b));
+  return 1 / (1 + Math.exp(x));
+}
+
+function sharesForCredits(b, qSide, qOther, credits) {
+  const m = (lmsrCost(b, qSide, qOther) + credits) / b;
+  return b * (m + Math.log1p(-Math.exp(qOther / b - m))) - qSide;
+}
+
+// ---- helpers ------------------------------------------------------------------
+
+const now = () => Date.now() / 1000;
+
+// ---- identity: verify the token Cloudflare Access attaches to every request ----
+
+const b64url = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+const b64urlJson = s => JSON.parse(new TextDecoder().decode(b64url(s)));
+
+let keyCache = {team: "", at: 0, keys: []};
+
+// Signing keys are cached for an hour. `refresh` asks for a newer copy (keys rotate), at most once a minute.
+async function accessKeys(team, fetchFn, refresh) {
+  const age = Date.now() - keyCache.at;
+  if (keyCache.team !== team || age > 3600e3 || (refresh && age > 60e3)) {
+    let res;
+    try { res = await fetchFn(`https://${team}/cdn-cgi/access/certs`); } catch (e) { res = null; }
+    if (!res || !res.ok) throw new ApiError(503, "Sign-in is temporarily unavailable. Try again shortly.");
+    keyCache = {team, at: Date.now(), keys: (await res.json()).keys || []};
+  }
+  return keyCache.keys;
+}
+
+// Returns the token's claims if it is a valid, unexpired Access token for this app; otherwise null.
+export async function verifyAccessJwt(token, team, aud, fetchFn = fetch) {
+  const parts = String(token || "").split(".");
+  if (parts.length !== 3) return null;
+  let header, claims, signature;
+  try {
+    header = b64urlJson(parts[0]); claims = b64urlJson(parts[1]); signature = b64url(parts[2]);
+  } catch (e) { return null; }
+  if (header.alg !== "RS256" || !header.kid) return null;
+  let jwk = (await accessKeys(team, fetchFn)).find(k => k.kid === header.kid);
+  if (!jwk) jwk = (await accessKeys(team, fetchFn, true)).find(k => k.kid === header.kid); // keys rotate
+  if (!jwk) return null;
+  const key = await crypto.subtle.importKey("jwk", jwk, {name: "RSASSA-PKCS1-v1_5", hash: "SHA-256"}, false, ["verify"]);
+  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, new TextEncoder().encode(parts[0] + "." + parts[1]));
+  if (!ok) return null;
+  const auds = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  if (!auds.includes(aud)) return null;
+  if (claims.iss !== `https://${team}`) return null;
+  if (typeof claims.exp !== "number" || claims.exp <= now()) return null;
+  if (typeof claims.nbf === "number" && claims.nbf > now() + 60) return null;
+  return claims;
+}
+
+// No "+" in the name part: plus-addressing would let one inbox open many accounts,
+// each with a fresh starting balance.
+function emailAllowed(email, domain) {
+  const escaped = domain.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^[a-z0-9._-]+@([a-z0-9-]+\\.)*${escaped}$`).test(email);
+}
+
+// The verified email of whoever is making this request.
+async function identify(request, env, domain) {
+  let email;
+  if (env.DEV_EMAIL) {
+    // Local development only: DEV_EMAIL lives in .dev.vars, which `wrangler deploy` never uploads.
+    // Never set it on the deployed Worker; it switches the CMU sign-in check off.
+    email = request.headers.get("X-Dev-Email") || env.DEV_EMAIL;
+  } else {
+    if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD) throw new ApiError(503, "The CMU sign-in gate isn't configured yet.");
+    const token = request.headers.get("Cf-Access-Jwt-Assertion");
+    const claims = token && await verifyAccessJwt(token, env.ACCESS_TEAM_DOMAIN, env.ACCESS_AUD);
+    if (!claims || typeof claims.email !== "string") throw new ApiError(401, "Sign in with your CMU email.");
+    email = claims.email;
+  }
+  email = email.trim().toLowerCase();
+  if (!emailAllowed(email, domain)) throw new ApiError(403, `Only @${domain} emails can use this.`);
+  return email;
+}
+
+const userJson = u => ({id: u.id, name: u.name, email: u.email, balance: u.balance, is_admin: !!u.is_admin});
+
+const marketJson = m => ({
+  id: m.id, question: m.question, description: m.description, creator: m.creator,
+  status: m.status, outcome: m.outcome, closes_at: m.closes_at, created: m.created, b: m.b,
+  q_yes: m.q_yes, q_no: m.q_no, p_yes: priceYes(m.b, m.q_yes, m.q_no),
+  volume: m.volume, traders: m.traders,
+});
+
+const MARKET_SELECT = `
+SELECT m.*, u.name AS creator,
+       COALESCE((SELECT SUM(ABS(credits)) FROM trades t WHERE t.market_id = m.id), 0) AS volume,
+       (SELECT COUNT(DISTINCT user_id) FROM trades t WHERE t.market_id = m.id) AS traders
+FROM markets m JOIN users u ON u.id = m.creator_id`;
+
+async function getMarket(db, id) {
+  const m = await db.prepare(MARKET_SELECT + " WHERE m.id = ?").bind(id).first();
+  if (!m) throw new ApiError(404, "No such market.");
+  return m;
+}
+
+function textField(data, key, lo, hi, label) {
+  let v = data[key];
+  if (typeof v !== "string") throw new ApiError(400, `${label} is required.`);
+  v = v.trim();
+  if (v.length < lo || v.length > hi) throw new ApiError(400, `${label} must be ${lo}-${hi} characters.`);
+  return v;
+}
+
+function numberField(data, key, label) {
+  const v = data[key];
+  if (typeof v !== "number" || !Number.isFinite(v)) throw new ApiError(400, `${label} must be a number.`);
+  return v;
+}
+
+// Fails the surrounding batch unless the market is still open at the version we read.
+const guard = (db, id, version) => db.prepare(
+  `INSERT INTO guard (ok) SELECT NULL WHERE NOT EXISTS
+     (SELECT 1 FROM markets WHERE id = ? AND version = ? AND status = 'open')`).bind(id, version);
+
+// Runs `attempt` again if another write changed the market in between.
+async function withRetry(attempt) {
+  for (let i = 0; ; i++) {
+    try {
+      return await attempt();
+    } catch (e) {
+      const msg = String(e && e.message);
+      if (msg.includes("guard.ok")) {
+        if (i < 5) continue;
+        throw new ApiError(409, "This market is busy. Try again.");
+      }
+      if (msg.includes("CHECK constraint")) throw new ApiError(400, "You don't have enough for that trade.");
+      throw e;
+    }
+  }
+}
+
+// ---- endpoints ------------------------------------------------------------------
+
+async function join(ctx, data) {
+  if (ctx.user) throw new ApiError(409, "You already have an account.");
+  const name = textField(data, "name", 2, 40, "Display name");
+  try {
+    await ctx.db.prepare(
+      `INSERT INTO users (email, name, balance, is_admin, created)
+       VALUES (?, ?, ?, (SELECT COUNT(*) = 0 FROM users), ?)`)
+      .bind(ctx.email, name, START_BALANCE, now()).run();
+  } catch (e) {
+    if (String(e.message).includes("UNIQUE")) throw new ApiError(409, "You already have an account.");
+    throw e;
+  }
+  const u = await ctx.db.prepare("SELECT * FROM users WHERE email = ?").bind(ctx.email).first();
+  return {user: userJson(u)};
+}
+
+async function me(ctx) {
+  return {user: ctx.user ? userJson(ctx.user) : null, email: ctx.email};
+}
+
+async function listMarkets(ctx) {
+  const {results} = await ctx.db.prepare(MARKET_SELECT + " ORDER BY m.status = 'open' DESC, m.created DESC").all();
+  return {markets: results.map(marketJson)};
+}
+
+async function marketDetail(ctx, id) {
+  const m = await getMarket(ctx.db, id);
+  const [hist, recent, pos] = await ctx.db.batch([
+    ctx.db.prepare(`SELECT ts, p FROM (SELECT id, ts, p_yes_after AS p FROM trades WHERE market_id = ?
+                    ORDER BY id DESC LIMIT 1000) ORDER BY id`).bind(id), // the chart shows the latest 1,000 trades
+    ctx.db.prepare(`SELECT u.name, t.side, t.shares, t.credits, t.ts FROM trades t
+                    JOIN users u ON u.id = t.user_id WHERE t.market_id = ? ORDER BY t.id DESC LIMIT 20`).bind(id),
+    ctx.db.prepare("SELECT yes, no FROM positions WHERE user_id = ? AND market_id = ?").bind(ctx.user ? ctx.user.id : -1, id),
+  ]);
+  return {
+    market: marketJson(m),
+    history: [{ts: m.created, p: 0.5}, ...hist.results],
+    trades: recent.results,
+    position: pos.results[0] || {yes: 0, no: 0},
+  };
+}
+
+async function createMarket(ctx, data) {
+  const question = typeof data.question === "string" ? data.question.trim() : "";
+  if (!question) throw new ApiError(400, "Question is required.");
+  const description = textField(data, "description", 0, 2000, "Resolution criteria");
+  const closesAt = numberField(data, "closes_at", "Closing time");
+  if (closesAt <= now()) throw new ApiError(400, "Closing time must be in the future.");
+  if (closesAt > now() + 10 * 365 * 86400) throw new ApiError(400, "Closing time is too far away.");
+  const res = await ctx.db.prepare(
+    "INSERT INTO markets (question, description, creator_id, b, closes_at, created) VALUES (?, ?, ?, ?, ?, ?)")
+    .bind(question, description, ctx.user.id, LIQUIDITY, closesAt, now()).run();
+  return {id: res.meta.last_row_id};
+}
+
+async function trade(ctx, id, data) {
+  const {db} = ctx, uid = ctx.user.id;
+  const side = data.side, action = data.action;
+  if (!["yes", "no"].includes(side) || !["buy", "sell"].includes(action)) throw new ApiError(400, "Bad trade.");
+  const amount = numberField(data, "amount", action === "buy" ? "Amount" : "Shares");
+
+  return withRetry(async () => {
+    const m = await getMarket(db, id);
+    if (m.status !== "open") throw new ApiError(400, "This market is resolved.");
+    if (m.closes_at <= now()) throw new ApiError(400, "Trading has closed on this market.");
+    const [userRow, pos] = await db.batch([
+      db.prepare("SELECT balance FROM users WHERE id = ?").bind(uid),
+      db.prepare("SELECT yes, no FROM positions WHERE user_id = ? AND market_id = ?").bind(uid, id),
+    ]);
+    const balance = userRow.results[0].balance;
+    const held = pos.results[0] ? pos.results[0][side] : 0;
+    let [qSide, qOther] = side === "yes" ? [m.q_yes, m.q_no] : [m.q_no, m.q_yes];
+
+    let deltaShares, deltaBalance;
+    if (action === "buy") {
+      if (amount < 1) throw new ApiError(400, "Minimum buy is 1 credit.");
+      if (amount > balance + 1e-9) throw new ApiError(400, "You don't have that many credits.");
+      const credits = Math.min(amount, balance);
+      deltaShares = sharesForCredits(m.b, qSide, qOther, credits);
+      deltaBalance = -credits;
+    } else {
+      if (amount < 0.01) throw new ApiError(400, "Enter how many shares to sell (at least 0.01).");
+      if (amount > held + 1e-6) throw new ApiError(400, `You only hold ${held.toFixed(2)} ${side.toUpperCase()} shares.`);
+      const shares = Math.min(amount, held);
+      deltaBalance = lmsrCost(m.b, qSide, qOther) - lmsrCost(m.b, qSide - shares, qOther);
+      deltaShares = -shares;
+    }
+    qSide += deltaShares;
+    const [qYes, qNo] = side === "yes" ? [qSide, qOther] : [qOther, qSide];
+    const pAfter = priceYes(m.b, qYes, qNo);
+
+    // One atomic batch: it all applies, or (stale market / not enough funds) none of it does.
+    await db.batch([
+      guard(db, id, m.version),
+      db.prepare("UPDATE markets SET q_yes = ?, q_no = ?, version = version + 1 WHERE id = ?").bind(qYes, qNo, id),
+      db.prepare("UPDATE users SET balance = balance + ? WHERE id = ?").bind(deltaBalance, uid),
+      db.prepare("INSERT OR IGNORE INTO positions (user_id, market_id) VALUES (?, ?)").bind(uid, id),
+      db.prepare(`UPDATE positions SET ${side} = ${side} + ? WHERE user_id = ? AND market_id = ?`).bind(deltaShares, uid, id),
+      db.prepare("INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .bind(uid, id, side, deltaShares, -deltaBalance, pAfter, now()),
+    ]);
+    return {shares: deltaShares, credits: -deltaBalance, p_yes: pAfter};
+  });
+}
+
+async function resolve(ctx, id, data) {
+  const {db} = ctx;
+  if (!ctx.user.is_admin) throw new ApiError(403, "Only the admin can resolve markets.");
+  const outcome = data.outcome;
+  if (!["yes", "no"].includes(outcome)) throw new ApiError(400, "Outcome must be yes or no.");
+  return withRetry(async () => {
+    const m = await getMarket(db, id);
+    if (m.status !== "open") throw new ApiError(400, "Already resolved.");
+    // Each winning share pays 1 credit; losing shares pay nothing.
+    await db.batch([
+      guard(db, id, m.version),
+      db.prepare(`UPDATE users SET balance = balance + (
+                    SELECT ${outcome} FROM positions p WHERE p.user_id = users.id AND p.market_id = ?)
+                  WHERE id IN (SELECT user_id FROM positions WHERE market_id = ?)`).bind(id, id),
+      db.prepare("UPDATE markets SET status = 'resolved', outcome = ?, resolved_at = ?, version = version + 1 WHERE id = ?")
+        .bind(outcome, now(), id),
+    ]);
+    return {ok: true};
+  });
+}
+
+async function portfolio(ctx) {
+  const {results} = await ctx.db.prepare(
+    `SELECT p.yes, p.no, m.id, m.question, m.status, m.outcome, m.b, m.q_yes, m.q_no
+     FROM positions p JOIN markets m ON m.id = p.market_id
+     WHERE p.user_id = ? AND (p.yes > 0.005 OR p.no > 0.005) ORDER BY m.status, m.id DESC`).bind(ctx.user.id).all();
+  return {positions: results.map(r => {
+    const p = priceYes(r.b, r.q_yes, r.q_no);
+    const value = r.status === "open" ? r.yes * p + r.no * (1 - p) : r[r.outcome];
+    return {market_id: r.id, question: r.question, status: r.status, outcome: r.outcome,
+            yes: r.yes, no: r.no, p_yes: p, value};
+  })};
+}
+
+async function leaderboard(ctx) {
+  const [pos, users] = await ctx.db.batch([
+    ctx.db.prepare(`SELECT p.user_id, p.yes, p.no, m.b, m.q_yes, m.q_no FROM positions p
+                    JOIN markets m ON m.id = p.market_id WHERE m.status = 'open'`),
+    ctx.db.prepare("SELECT id, name, balance FROM users"),
+  ]);
+  const holdings = {};
+  for (const r of pos.results) {
+    const p = priceYes(r.b, r.q_yes, r.q_no);
+    holdings[r.user_id] = (holdings[r.user_id] || 0) + r.yes * p + r.no * (1 - p);
+  }
+  const board = users.results.map(r => ({id: r.id, name: r.name, balance: r.balance,
+                                         net_worth: r.balance + (holdings[r.id] || 0)}));
+  board.sort((a, b) => b.net_worth - a.net_worth);
+  return {leaderboard: board, start_balance: START_BALANCE};
+}
+
+// Every route needs a verified CMU email; "needs account" also needs a display name chosen.
+const ROUTES = [ // method, path pattern, handler, needs account
+  ["GET", /^\/api\/me$/, me, false],
+  ["POST", /^\/api\/join$/, join, false],
+  ["GET", /^\/api\/markets$/, listMarkets, false],
+  ["POST", /^\/api\/markets$/, createMarket, true],
+  ["GET", /^\/api\/markets\/(\d+)$/, marketDetail, false],
+  ["POST", /^\/api\/markets\/(\d+)\/trade$/, trade, true],
+  ["POST", /^\/api\/markets\/(\d+)\/resolve$/, resolve, true],
+  ["GET", /^\/api\/portfolio$/, portfolio, true],
+  ["GET", /^\/api\/leaderboard$/, leaderboard, false],
+];
+
+async function handle(request, env) {
+  const url = new URL(request.url);
+  const ctx = {db: env.DB, domain: (env.ALLOWED_DOMAIN || "cmu.edu").toLowerCase(), email: null, user: null};
+  const json = (code, obj) => {
+    const headers = {"Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"};
+    return new Response(JSON.stringify(obj), {status: code, headers});
+  };
+  try {
+    let route, match;
+    for (const r of ROUTES) {
+      match = url.pathname.match(r[1]);
+      if (r[0] === request.method && match) { route = r; break; }
+    }
+    if (!route) throw new ApiError(404, "Not found.");
+
+    let data;
+    if (request.method === "POST") {
+      // Cross-site request forgery: another site can make a signed-in browser send a form-style POST,
+      // but not one whose type is exactly application/json, and browsers label where a request came from.
+      const type = (request.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase();
+      if (type !== "application/json") throw new ApiError(415, "Send JSON.");
+      const from = request.headers.get("Sec-Fetch-Site");
+      if (from && from !== "same-origin") throw new ApiError(403, "Requests must come from this site.");
+      if (Number(request.headers.get("Content-Length")) > 65536) throw new ApiError(413, "Too large.");
+      const text = await request.text();
+      if (text.length > 65536) throw new ApiError(413, "Too large.");
+      try { data = JSON.parse(text || "{}"); } catch (e) { throw new ApiError(400, "Bad JSON."); }
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw new ApiError(400, "Bad JSON.");
+    }
+
+    ctx.email = await identify(request, env, ctx.domain);
+    ctx.user = await ctx.db.prepare("SELECT * FROM users WHERE email = ?").bind(ctx.email).first();
+    if (route[3] && !ctx.user) throw new ApiError(403, "Pick a display name first.");
+
+    const args = match.slice(1).map(Number);
+    if (!args.every(Number.isSafeInteger)) throw new ApiError(404, "Not found.");
+    return json(200, await route[2](ctx, ...args, data));
+  } catch (e) {
+    if (e instanceof ApiError) return json(e.code, {error: e.message});
+    console.error(e && e.stack || e);
+    return json(500, {error: "Server error."});
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.hostname === "polycmu.adam.cm") { // the site's old address
+      url.hostname = "cauldet.adam.cm"; url.protocol = "https:";
+      return Response.redirect(url.toString(), 301);
+    }
+    if (url.protocol === "http:" && !env.DEV_EMAIL) {
+      url.protocol = "https:";
+      return Response.redirect(url.toString(), 301);
+    }
+    if (url.pathname.startsWith("/api/")) return handle(request, env);
+    return env.ASSETS.fetch(request);
+  },
+};

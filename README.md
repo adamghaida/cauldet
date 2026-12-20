@@ -1,0 +1,78 @@
+# Cauldet
+
+A small prediction market for a campus, played with in-game credits. People ask
+yes/no questions about campus life, trade on the answer, and the leaderboard
+shows who called it.
+
+Credits are points only. They have no cash value and cannot be bought, sold or
+cashed out. This is a student project and is not affiliated with or endorsed by
+Carnegie Mellon University.
+
+![The Cauldet sign-in screen](docs/sign-in.png)
+
+## What it does
+
+- **Sign-in with a university email.** Cloudflare Access sits in front of the
+  site and emails each visitor a one-time code. The app has no passwords: the
+  verified email is the account, and a new person only picks a display name.
+- **Markets.** Anyone signed in can create a yes/no question with resolution
+  criteria and a closing date.
+- **Trading.** Prices start at 50% and move as people buy and sell. An
+  automated market maker (LMSR) is always the other side of the trade, so a
+  market works with two people in it.
+- **Resolution.** The admin resolves each market; every winning share pays one
+  credit. The first person to join is the admin.
+- **Portfolio and leaderboard.** Everyone starts with 1,000 credits and is
+  ranked by cash plus open positions at current prices.
+
+## How it is built
+
+| Part | File |
+| --- | --- |
+| API and market maker (Cloudflare Worker) | `src/worker.js` |
+| Front end, one page of plain JavaScript | `public/index.html` |
+| Database schema (Cloudflare D1, SQLite) | `schema.sql` |
+| Deploy config | `wrangler.toml` |
+| Public logo for the sign-in screen | `logo/` |
+
+There is no build step and no framework. The only dependency is Wrangler.
+
+Every write that moves credits runs as one D1 batch, so it applies fully or not
+at all. Each batch first checks that the market has not changed since it was
+read, and the tables refuse negative balances and positions, so two trades
+landing at once cannot overspend.
+
+## Run it locally
+
+```bash
+npm install
+cp .dev.vars.example .dev.vars
+npm run db:local
+npm run dev
+```
+
+`.dev.vars` sets `DEV_EMAIL`, which stands in for the Cloudflare Access sign-in
+on your machine. To act as someone else in a test, send an `X-Dev-Email`
+header. Never set `DEV_EMAIL` on a deployed Worker.
+
+## Deploy your own
+
+1. Create a D1 database with `npx wrangler d1 create <name>` and put its id and
+   name in `wrangler.toml` (and in the `db:` scripts in `package.json`).
+2. Set `routes` in `wrangler.toml` to your own hostname, and remove the
+   redirect for the old hostname at the bottom of `src/worker.js`.
+3. Run `npm run db:remote`, then `npm run deploy`.
+4. In Cloudflare Zero Trust, create a self-hosted Access application for that
+   hostname with a policy that allows the email endings you want, and turn on
+   the One-time PIN login method.
+5. Copy the team domain and the application's AUD tag into
+   `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` in `wrangler.toml`, set
+   `ALLOWED_DOMAIN`, and deploy again.
+
+Until `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` are set, the API refuses every
+request. The values in this repository belong to the original deployment; they
+are identifiers, not secrets, but they will not work for yours.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

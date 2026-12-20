@@ -1,0 +1,16 @@
+{
+  "name": "cauldet",
+  "version": "1.0.0",
+  "description": "A small play-money prediction market for a campus, on Cloudflare Workers and D1.",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:local": "wrangler d1 execute polycmu --local --file=schema.sql",
+    "db:remote": "wrangler d1 execute polycmu --remote --file=schema.sql"
+  },
+  "devDependencies": {
+    "wrangler": "^4.176.0"
+  }
+}

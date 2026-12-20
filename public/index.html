@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cauldet</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='11' fill='%23c41230'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@300;400;500;600&display=swap">
+<style>
+  /* Swiss minimal: white ground, black hairlines, one red accent, large thin numerals. */
+  :root {
+    --bg: #ffffff; --ink: #0a0a0a; --muted: #5c5c5c; --line: #e4e4e4; --accent: #c41230;
+    --sans: "Hanken Grotesk", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 400 15px/1.5 var(--sans); -webkit-font-smoothing: antialiased; }
+  a { color: inherit; text-decoration: none; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  header { background: var(--bg); position: sticky; top: 0; z-index: 5; }
+  .bar { max-width: 1040px; margin: 0 auto; padding: 18px 24px; display: flex; align-items: center; gap: 28px; flex-wrap: wrap; }
+  .logo { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 18px; letter-spacing: -0.02em; }
+  .logo::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+  nav { display: flex; gap: 22px; flex: 1 1 auto; white-space: nowrap; }
+  nav a { font-size: 14px; padding-bottom: 2px; border-bottom: 1px solid transparent; }
+  nav a.on, nav a:hover { border-bottom-color: var(--ink); }
+  .who { display: flex; align-items: center; gap: 16px; font-size: 14px; }
+  .bal { font-weight: 500; font-variant-numeric: tabular-nums; }
+  main { max-width: 1040px; margin: 0 auto; padding: 28px 24px 72px; }
+  h1 { font-size: clamp(34px, 6vw, 60px); font-weight: 500; letter-spacing: -0.04em; line-height: 1; margin: 0 0 10px; text-wrap: balance; }
+  h1.q { font-size: clamp(28px, 4.2vw, 44px); letter-spacing: -0.03em; line-height: 1.08; }
+  h2 { font-size: 14px; font-weight: 600; margin: 0 0 12px; }
+  .sub { color: var(--muted); font-size: 14px; margin: 0 0 24px; }
+  .card { border-top: 1px solid var(--ink); padding: 14px 0 22px; }
+  .grid { display: flex; flex-direction: column; counter-reset: mkt; }
+  .mkt { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; column-gap: 16px; row-gap: 10px;
+         grid-template-areas: "n q p" "n m p" "n t p"; align-items: start; padding: 14px 0 26px; }
+  .mkt::before { grid-area: n; counter-increment: mkt; content: counter(mkt, decimal-leading-zero); font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; padding-top: 5px; }
+  .mkt .q { grid-area: q; font-size: 22px; font-weight: 500; line-height: 1.25; letter-spacing: -0.01em; }
+  .mkt:hover .q { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 4px; }
+  .mkt .row { grid-area: p; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; min-width: 110px; }
+  .mkt .meter { grid-area: m; }
+  .mkt .meta { grid-area: t; }
+  .pct { font-size: 56px; font-weight: 300; line-height: 0.95; letter-spacing: -0.04em; font-variant-numeric: tabular-nums; }
+  .pct small { display: block; font-size: 12px; font-weight: 400; letter-spacing: 0; color: var(--muted); margin-top: 6px; text-align: right; }
+  .pctrow .pct small { text-align: left; }
+  .meter { height: 2px; background: var(--line); }
+  .meter i { display: block; height: 100%; background: var(--accent); }
+  .meta { color: var(--muted); font-size: 13px; }
+  .tag { display: inline-block; padding: 1px 8px; font-size: 12px; font-weight: 500; border: 1px solid var(--ink); white-space: nowrap; }
+  .tag.yes { background: var(--ink); color: #fff; } .tag.no { background: #fff; color: var(--ink); }
+  .tag.closed { border-color: var(--muted); color: var(--muted); }
+  .two { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 40px; align-items: start; }
+  @media (max-width: 800px) { .two { grid-template-columns: minmax(0, 1fr); gap: 0; } }
+  .stack { display: flex; flex-direction: column; }
+  button, .btn { font: inherit; font-weight: 500; min-height: 44px; border: 1px solid var(--ink); background: #fff;
+                 color: var(--ink); border-radius: 0; padding: 8px 18px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+  button:hover, .btn:hover { background: var(--ink); color: #fff; }
+  button.primary, .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.primary:hover, .btn.primary:hover { background: #9d0e26; border-color: #9d0e26; }
+  button.yes.on, button.no.on { background: var(--ink); color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.link { min-height: 0; border: 0; background: none; padding: 0; color: var(--muted); font-weight: 400; text-decoration: underline; text-underline-offset: 3px; }
+  button.link:hover { background: none; color: var(--ink); }
+  .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }
+  .tabs { display: flex; gap: 20px; margin-bottom: 16px; }
+  .tabs button { min-height: 0; border: 0; background: none; padding: 0 0 3px; color: var(--muted); border-bottom: 1px solid transparent; font-weight: 600; font-size: 14px; }
+  .tabs button:hover { background: none; color: var(--ink); }
+  .tabs button.on { color: var(--ink); border-bottom-color: var(--ink); }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+  input, textarea { font: inherit; width: 100%; padding: 10px 0; border: 0; border-bottom: 1px solid var(--ink); border-radius: 0; background: transparent; color: var(--ink); }
+  textarea { border: 1px solid var(--ink); padding: 10px 12px; margin-top: 6px; }
+  input:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 1px 0 var(--accent); }
+  input::placeholder, textarea::placeholder { color: #8a8a8a; }
+  .field { margin-bottom: 20px; }
+  .hint { color: var(--muted); font-size: 13px; margin-top: 6px; }
+  .preview { font-size: 13px; color: var(--muted); margin: 12px 0 16px; min-height: 40px; }
+  .preview b { color: var(--ink); font-weight: 600; }
+  .err { color: var(--accent); font-size: 13px; min-height: 20px; margin-top: 10px; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 400; }
+  th, td { padding: 11px 8px 11px 0; border-bottom: 1px solid var(--line); }
+  tr:last-child td { border-bottom: 0; }
+  .num { text-align: right; padding-right: 0; font-variant-numeric: tabular-nums; }
+  .up { color: var(--ink); font-weight: 600; } .down { color: var(--accent); }
+  .narrow { max-width: 420px; margin: 40px auto; }
+  .narrow h1 { font-size: 34px; letter-spacing: -0.03em; }
+  .wide { max-width: 640px; }
+  .head { display: flex; justify-content: space-between; align-items: end; gap: 16px; margin-bottom: 8px; flex-wrap: wrap; }
+  .desc { white-space: pre-wrap; }
+  .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; margin-bottom: 8px; }
+  .stats .pct { font-size: clamp(28px, 5vw, 48px); margin-top: 6px; }
+  @media (max-width: 560px) { .stats { grid-template-columns: minmax(0, 1fr); gap: 0; } .mkt { grid-template-columns: 28px minmax(0, 1fr) auto; } .pct { font-size: 40px; } }
+  svg text { font-size: 11px; fill: var(--muted); font-family: var(--sans); }
+  footer { max-width: 1040px; margin: 0 auto; padding: 0 24px 36px; color: var(--muted); font-size: 12px; }
+  .empty { color: var(--muted); padding: 30px 0; }
+  @media (prefers-reduced-motion: no-preference) { button, .btn, nav a { transition: background .12s, color .12s, border-color .12s; } }
+</style>
+</head>
+<body>
+<header><div class="bar" id="bar"></div></header>
+<main id="app"></main>
+<footer>Credits (cr) are in-game points only. They have no cash value and can't be bought, sold or cashed out.</footer>
+<script>
+"use strict";
+let user = null, myEmail = "";
+
+// ---- tiny DOM helper: h("div", {class: "x", onclick: fn}, child, "text") ----
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "class") el.className = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
+  return el;
+}
+const svgEl = (tag, attrs, ...kids) => {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, v);
+  el.append(...kids);
+  return el;
+};
+
+async function api(path, body) {
+  let res;
+  try {
+    res = await fetch("/api" + path, body === undefined ? {} : {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  } catch (e) { // an expired sign-in shows up as a blocked redirect to the sign-in page
+    throw new Error("Couldn't reach Cauldet. Your sign-in may have expired: reload the page.");
+  }
+  const data = await res.json().catch(() => ({error: "Server error."}));
+  if (!res.ok) throw new Error(data.error || "Something went wrong.");
+  return data;
+}
+
+const cr = n => Math.round(n).toLocaleString();
+const sh = n => (Math.round(n * 100) / 100).toLocaleString(undefined, {maximumFractionDigits: 2});
+const pct = p => (p < 0.01 ? "<1" : p > 0.99 ? ">99" : Math.round(p * 100)) + "%";
+const when = ts => new Date(ts * 1000).toLocaleDateString(undefined, {month: "short", day: "numeric", year: "numeric"});
+const isClosed = m => m.status === "open" && m.closes_at * 1000 <= Date.now();
+
+// ---- LMSR, mirrored from the server for trade previews ----
+function cost(b, q1, q2) { const a = q1 / b, c = q2 / b, m = Math.max(a, c); return b * (m + Math.log(Math.exp(a - m) + Math.exp(c - m))); }
+function sharesFor(b, qSide, qOther, credits) { const m = (cost(b, qSide, qOther) + credits) / b; return b * (m + Math.log1p(-Math.exp(qOther / b - m))) - qSide; }
+
+function statusTag(m) {
+  if (m.status === "resolved") return h("span", {class: "tag " + m.outcome}, "Resolved " + m.outcome.toUpperCase());
+  if (isClosed(m)) return h("span", {class: "tag closed"}, "Closed, awaiting resolution");
+  return null;
+}
+
+// ---- header ----
+function renderBar() {
+  const route = location.hash.slice(1) || "/";
+  const link = (href, text) => h("a", {href: "#" + href, class: route === href ? "on" : ""}, text);
+  document.getElementById("bar").replaceChildren(
+    h("a", {href: "#/", class: "logo"}, "cauldet"),
+    h("nav", null, link("/", "Markets"), link("/leaderboard", "Leaderboard"),
+      user && link("/portfolio", "Portfolio"), user && link("/new", "New market")),
+    user
+      ? h("div", {class: "who"}, h("span", {class: "bal"}, cr(user.balance) + " cr"),
+          h("span", null, user.name + (user.is_admin ? " (admin)" : "")),
+          h("a", {href: "/cdn-cgi/access/logout", style: "color:var(--muted)"}, "Log out"))
+      : h("div", {class: "who"}, h("a", {href: "#/join", class: "btn primary"}, "Join")));
+}
+
+// ---- views ----
+async function marketsView() {
+  const {markets} = await api("/markets");
+  const card = m => h("a", {href: "#/m/" + m.id, class: "card mkt"},
+    h("div", {class: "q"}, m.question),
+    h("div", {class: "row"},
+      h("div", {class: "pct"}, pct(m.p_yes), h("small", null, "chance")), statusTag(m)),
+    h("div", {class: "meter"}, h("i", {style: "width:" + m.p_yes * 100 + "%"})),
+    h("div", {class: "meta"}, cr(m.volume) + " cr volume · " + m.traders + " trader" + (m.traders === 1 ? "" : "s") +
+      (m.status === "open" ? " · closes " + when(m.closes_at) : "")));
+  const open = markets.filter(m => m.status === "open"), done = markets.filter(m => m.status !== "open");
+  return h("div", null,
+    h("div", {class: "head"},
+      h("div", null, h("h1", null, "Markets"),
+        h("p", {class: "sub", style: "margin:0"}, "Call what happens on campus. Played with in-game credits; everyone starts with 1,000.")),
+      user && h("a", {href: "#/new", class: "btn primary"}, "New market")),
+    open.length ? h("div", {class: "grid"}, open.map(card))
+      : h("div", {class: "card empty"}, "No open markets yet. " + (user ? "Create the first one." : "Join and create the first one.")),
+    done.length ? [h("h2", {style: "margin:36px 0 12px"}, "Resolved"), h("div", {class: "grid"}, done.map(card))] : null);
+}
+
+function chart(history) {
+  const W = 620, H = 200, L = 34, R = 8, T = 10, B = 22;
+  const pts = history.concat([{ts: Date.now() / 1000, p: history[history.length - 1].p}]);
+  const t0 = pts[0].ts, span = Math.max(1, pts[pts.length - 1].ts - t0);
+  const x = ts => L + (ts - t0) / span * (W - L - R), y = p => T + (1 - p) * (H - T - B);
+  let d = "M" + x(pts[0].ts) + " " + y(pts[0].p);
+  for (let i = 1; i < pts.length; i++) d += " H" + x(pts[i].ts) + " V" + y(pts[i].p);
+  const svg = svgEl("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%", role: "img", "aria-label": "YES price over time"});
+  for (const g of [0, 0.25, 0.5, 0.75, 1]) {
+    svg.append(svgEl("line", {x1: L, x2: W - R, y1: y(g), y2: y(g), stroke: "#e4e4e4", "stroke-dasharray": g === 0.5 ? "" : "3 4"}));
+    svg.append(svgEl("text", {x: L - 6, y: y(g) + 4, "text-anchor": "end"}, g * 100 + "%"));
+  }
+  svg.append(svgEl("path", {d, fill: "none", stroke: "#c41230", "stroke-width": 1.5, "stroke-linejoin": "round"}));
+  const last = pts[pts.length - 1];
+  svg.append(svgEl("circle", {cx: x(last.ts), cy: y(last.p), r: 3.5, fill: "#c41230"}));
+  svg.append(svgEl("text", {x: L, y: H - 5}, when(t0)));
+  svg.append(svgEl("text", {x: W - R, y: H - 5, "text-anchor": "end"}, "now"));
+  return svg;
+}
+
+async function marketView(id) {
+  const {market: m, history, trades, position} = await api("/markets/" + id);
+  const tradable = m.status === "open" && !isClosed(m);
+  const state = {action: "buy", side: "yes"};
+  const panel = h("div", {class: "card"});
+
+  function drawPanel() {
+    if (!tradable) {
+      panel.replaceChildren(h("h2", null, "Trading closed"),
+        h("p", {class: "meta"}, m.status === "resolved" ? "This market resolved " + m.outcome.toUpperCase() + ". Winning shares paid 1 credit each."
+          : "Waiting for the admin to resolve this market."));
+      return;
+    }
+    if (!user) {
+      panel.replaceChildren(h("h2", null, "Trade"), h("p", {class: "meta"}, "Pick a display name to start trading."),
+        h("a", {href: "#/join", class: "btn primary"}, "Join"));
+      return;
+    }
+    const held = position[state.side];
+    const input = h("input", {type: "number", min: "0", step: "any", inputmode: "decimal",
+      placeholder: state.action === "buy" ? "Credits to spend" : "Shares to sell"});
+    const preview = h("div", {class: "preview"}), err = h("div", {class: "err"});
+    const go = h("button", {class: "primary", style: "width:100%"}, state.action === "buy" ? "Buy " : "Sell ", state.side.toUpperCase());
+    const [qs, qo] = state.side === "yes" ? [m.q_yes, m.q_no] : [m.q_no, m.q_yes];
+    const update = () => {
+      const v = parseFloat(input.value);
+      err.textContent = "";
+      if (!(v > 0)) { preview.replaceChildren(); return; }
+      if (state.action === "buy") {
+        const s = sharesFor(m.b, qs, qo, v);
+        preview.replaceChildren("You get ", h("b", null, sh(s) + " shares"), " at an average of " + (v / s).toFixed(2) +
+          " cr. Pays ", h("b", null, cr(s) + " cr"), " if " + state.side.toUpperCase() + ".");
+      } else {
+        const s = Math.min(v, held);
+        const got = cost(m.b, qs, qo) - cost(m.b, qs - s, qo);
+        preview.replaceChildren("You receive ", h("b", null, sh(got) + " cr"), " for " + sh(s) + " shares.");
+      }
+    };
+    input.addEventListener("input", update);
+    const set = patch => { Object.assign(state, patch); drawPanel(); };
+    const submit = async () => {
+      if (go.disabled) return;
+      go.disabled = true;
+      try {
+        await api(`/markets/${id}/trade`, {side: state.side, action: state.action, amount: parseFloat(input.value)});
+        user = (await api("/me")).user;
+        render();
+      } catch (e) { err.textContent = e.message; go.disabled = false; }
+    };
+    go.addEventListener("click", submit);
+    input.addEventListener("keydown", e => { if (e.key === "Enter") submit(); });
+    panel.replaceChildren(
+      h("div", {class: "tabs"},
+        h("button", {class: state.action === "buy" ? "on" : "", onclick: () => set({action: "buy"})}, "Buy"),
+        h("button", {class: state.action === "sell" ? "on" : "", onclick: () => set({action: "sell"})}, "Sell")),
+      h("div", {class: "seg"},
+        h("button", {class: "yes" + (state.side === "yes" ? " on" : ""), onclick: () => set({side: "yes"})}, "YES " + Math.round(m.p_yes * 100) + "%"),
+        h("button", {class: "no" + (state.side === "no" ? " on" : ""), onclick: () => set({side: "no"})}, "NO " + Math.round((1 - m.p_yes) * 100) + "%")),
+      input,
+      h("div", {class: "hint"}, state.action === "buy" ? "Balance: " + cr(user.balance) + " cr"
+        : ["You hold " + sh(held) + " " + state.side.toUpperCase() + " shares. ",
+           held > 0 && h("button", {class: "link", onclick: () => { input.value = held; update(); }}, "Sell all")]),
+      preview, go, err);
+  }
+  drawPanel();
+
+  const resolveCard = user && user.is_admin && m.status === "open" && h("div", {class: "card"},
+    h("h2", null, "Resolve (admin)"),
+    h("p", {class: "meta", style: "margin-top:0"}, "Pays out every winning share and ends trading. This can't be undone."),
+    h("div", {class: "seg", style: "margin:0"}, ["yes", "no"].map(o =>
+      h("button", {onclick: async () => {
+        if (!confirm("Resolve this market " + o.toUpperCase() + "?")) return;
+        try { await api(`/markets/${id}/resolve`, {outcome: o}); user = (await api("/me")).user; render(); }
+        catch (e) { alert(e.message); }
+      }}, "Resolve " + o.toUpperCase()))));
+
+  return h("div", null,
+    h("h1", {class: "q"}, m.question),
+    h("p", {class: "sub"}, "By " + m.creator + " · " + cr(m.volume) + " cr volume · " +
+      (m.status === "open" ? (isClosed(m) ? "closed " : "closes ") + when(m.closes_at) : "resolved")),
+    h("div", {class: "two"},
+      h("div", {class: "stack"},
+        h("div", {class: "card"},
+          h("div", {class: "pctrow", style: "display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:10px"},
+            h("div", {class: "pct"}, pct(m.p_yes), h("small", null, "chance of YES")), statusTag(m)),
+          chart(history)),
+        m.description && h("div", {class: "card"}, h("h2", null, "Resolution criteria"), h("div", {class: "desc"}, m.description)),
+        h("div", {class: "card"}, h("h2", null, "Recent trades"),
+          trades.length ? h("table", null, trades.map(t => h("tr", null,
+            h("td", null, t.name),
+            h("td", null, t.shares > 0 ? "bought " : "sold ", h("span", {class: "tag " + t.side}, t.side.toUpperCase())),
+            h("td", {class: "num"}, sh(Math.abs(t.shares)) + " sh"),
+            h("td", {class: "num"}, cr(Math.abs(t.credits)) + " cr"))))
+          : h("div", {class: "meta"}, "No trades yet. The price starts at 50%."))),
+      h("div", {class: "stack"},
+        panel,
+        (position.yes > 0.005 || position.no > 0.005) && h("div", {class: "card"}, h("h2", null, "Your position"),
+          position.yes > 0.005 && h("div", null, h("span", {class: "tag yes"}, "YES"), " " + sh(position.yes) + " shares"),
+          position.no > 0.005 && h("div", {style: "margin-top:6px"}, h("span", {class: "tag no"}, "NO"), " " + sh(position.no) + " shares")),
+        resolveCard)));
+}
+
+function field(labelText, input, hint) {
+  return h("div", {class: "field"}, h("label", null, labelText), input, hint && h("div", {class: "hint"}, hint));
+}
+
+function joinView() {
+  if (user) { location.hash = "#/"; return h("div"); }
+  const name = h("input", {type: "text", autocomplete: "nickname", maxlength: "40"});
+  const err = h("div", {class: "err"});
+  return h("div", {class: "card narrow"}, h("form", {onsubmit: async e => {
+    e.preventDefault();
+    try { user = (await api("/join", {name: name.value})).user; location.hash = "#/"; }
+    catch (ex) { err.textContent = ex.message; }
+  }},
+    h("h1", {style: "margin-bottom:6px"}, "Join Cauldet"),
+    h("p", {class: "sub"}, "Signed in as " + myEmail + "."),
+    field("Display name", name, "Shown on the leaderboard and on your trades."),
+    h("button", {class: "primary", style: "width:100%"}, "Join and get 1,000 credits"),
+    err));
+}
+
+function newMarketView() {
+  if (!user) { location.hash = "#/join"; return h("div"); }
+  const q = h("input", {type: "text", placeholder: "Will the dining hall reopen before spring break?"});
+  const d = h("textarea", {rows: "4", maxlength: "2000", placeholder: "Exactly what counts as YES, and what source settles it."});
+  const def = new Date(Date.now() + 14 * 864e5 - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
+  const c = h("input", {type: "datetime-local", value: def});
+  const err = h("div", {class: "err"});
+  return h("div", {class: "wide"},
+    h("h1", null, "New market"),
+    h("p", {class: "sub"}, "Ask a yes/no question with a clear answer by a clear date. The admin resolves it."),
+    h("form", {class: "card", onsubmit: async e => {
+      e.preventDefault();
+      try {
+        const {id} = await api("/markets", {question: q.value, description: d.value, closes_at: new Date(c.value).getTime() / 1000});
+        location.hash = "#/m/" + id;
+      } catch (ex) { err.textContent = ex.message; }
+    }},
+      field("Question", q), field("Resolution criteria", d), field("Trading closes", c),
+      h("button", {class: "primary"}, "Create market"), err));
+}
+
+async function portfolioView() {
+  if (!user) { location.hash = "#/join"; return h("div"); }
+  const {positions} = await api("/portfolio");
+  const open = positions.filter(p => p.status === "open");
+  const holdings = open.reduce((s, p) => s + p.value, 0);
+  const stat = (label, v) => h("div", {class: "card"}, h("div", {class: "meta"}, label), h("div", {class: "pct"}, cr(v) + " cr"));
+  return h("div", null,
+    h("h1", {style: "margin-bottom:24px"}, "Portfolio"),
+    h("div", {class: "stats"},
+      stat("Cash", user.balance), stat("Open positions", holdings), stat("Net worth", user.balance + holdings)),
+    h("div", {class: "card"},
+      open.length ? h("table", null,
+        h("tr", null, h("th", null, "Market"), h("th", null, "Holding"), h("th", {class: "num"}, "Chance"), h("th", {class: "num"}, "Value")),
+        open.map(p => h("tr", null,
+          h("td", null, h("a", {href: "#/m/" + p.market_id, style: "font-weight:600"}, p.question)),
+          h("td", null, p.yes > 0.005 && [h("span", {class: "tag yes"}, "YES"), " " + sh(p.yes) + " "],
+            p.no > 0.005 && [h("span", {class: "tag no"}, "NO"), " " + sh(p.no)]),
+          h("td", {class: "num"}, pct(p.p_yes)), h("td", {class: "num"}, cr(p.value) + " cr"))))
+      : h("div", {class: "empty"}, "No open positions. Pick a market and make a call.")));
+}
+
+async function leaderboardView() {
+  const {leaderboard, start_balance} = await api("/leaderboard");
+  return h("div", {class: "wide"},
+    h("h1", null, "Leaderboard"),
+    h("p", {class: "sub"}, "Net worth is cash plus open positions at current prices."),
+    h("div", {class: "card"}, h("table", null,
+      h("tr", null, h("th", null, "#"), h("th", null, "Trader"), h("th", {class: "num"}, "Net worth"), h("th", {class: "num"}, "Profit")),
+      leaderboard.map((r, i) => {
+        const profit = r.net_worth - start_balance;
+        return h("tr", {style: user && r.id === user.id ? "font-weight:700" : ""},
+          h("td", null, i + 1), h("td", null, r.name),
+          h("td", {class: "num"}, cr(r.net_worth) + " cr"),
+          h("td", {class: "num " + (profit > 0.5 ? "up" : profit < -0.5 ? "down" : "")}, (profit > 0.5 ? "+" : "") + cr(profit)));
+      }))));
+}
+
+// ---- router ----
+let renderSeq = 0;
+async function render() {
+  const seq = ++renderSeq;
+  const route = location.hash.slice(1) || "/";
+  renderBar();
+  const app = document.getElementById("app");
+  let view;
+  try {
+    const m = route.match(/^\/m\/(\d+)$/);
+    if (m) view = await marketView(m[1]);
+    else if (route === "/join") view = joinView();
+    else if (route === "/new") view = newMarketView();
+    else if (route === "/portfolio") view = await portfolioView();
+    else if (route === "/leaderboard") view = await leaderboardView();
+    else view = await marketsView();
+  } catch (e) {
+    view = h("div", {class: "card empty"}, e.message);
+  }
+  if (seq === renderSeq) { app.replaceChildren(view); renderBar(); }
+}
+
+window.addEventListener("hashchange", render);
+(async () => {
+  try { const r = await api("/me"); user = r.user; myEmail = r.email; } catch (e) {}
+  render();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+    balance REAL NOT NULL CHECK (balance >= -0.000001),
+    is_admin INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS markets (
+    id INTEGER PRIMARY KEY, question TEXT NOT NULL, description TEXT NOT NULL,
+    creator_id INTEGER NOT NULL, b REAL NOT NULL,
+    q_yes REAL NOT NULL DEFAULT 0, q_no REAL NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'open', outcome TEXT,
+    closes_at REAL NOT NULL, created REAL NOT NULL, resolved_at REAL,
+    version INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS positions (
+    user_id INTEGER NOT NULL, market_id INTEGER NOT NULL,
+    yes REAL NOT NULL DEFAULT 0 CHECK (yes >= -0.000001),
+    no REAL NOT NULL DEFAULT 0 CHECK (no >= -0.000001),
+    PRIMARY KEY (user_id, market_id));
+CREATE TABLE IF NOT EXISTS trades (
+    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, market_id INTEGER NOT NULL,
+    side TEXT NOT NULL, shares REAL NOT NULL, credits REAL NOT NULL,
+    p_yes_after REAL NOT NULL, ts REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS trades_market ON trades (market_id, id);
+-- Always empty. Writes insert NULL here when a market changed underneath them,
+-- which fails the NOT NULL constraint and rolls the whole batch back.
+CREATE TABLE IF NOT EXISTS guard (ok INTEGER NOT NULL);

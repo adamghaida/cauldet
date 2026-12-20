@@ -1,0 +1,8 @@
+# Public home for the sign-in screen's logo. The main site is behind the CMU sign-in gate,
+# so the sign-in page can't load an image from it.
+name = "cauldet-logo"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[assets]
+directory = "./public"

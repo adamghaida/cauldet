@@ -5,7 +5,7 @@
 
 const START_BALANCE = 1000;   // credits every new account gets
 const LIQUIDITY = 100;        // LMSR "b": higher = prices move less per credit
-const PRICE_FLOOR = 0.01;     // a buy can't push the chance of YES below 1% or above 99%
+const PRICE_FLOOR = 0.01;     // no trade can push the chance of YES below 1% or above 99%
 const EDGE = Math.log((1 - PRICE_FLOOR) / PRICE_FLOOR); // how far ahead one side's shares are at that limit, in units of b
 
 class ApiError extends Error {
@@ -281,7 +281,11 @@ async function trade(ctx, id, data) {
     } else {
       if (amount < 0.01) throw new ApiError(400, "Enter how many shares to sell (at least 0.01).");
       if (amount > held + 1e-6) throw new ApiError(400, `You only hold ${held.toFixed(2)} ${side.toUpperCase()} shares.`);
-      const shares = Math.min(amount, held);
+      // The same 1%-99% limit as buying: selling one side pushes the other side's price up.
+      const other = side === "yes" ? "NO" : "YES";
+      const fits = qSide - (qOther - EDGE * m.b);
+      if (fits < 0.01) throw new ApiError(400, `${other} is already at 99%, so ${side.toUpperCase()} can't be sold right now.`);
+      const shares = Math.min(amount, held, fits);
       deltaBalance = lmsrCost(m.b, qSide, qOther) - lmsrCost(m.b, qSide - shares, qOther);
       deltaShares = -shares;
     }
@@ -300,7 +304,8 @@ async function trade(ctx, id, data) {
         .bind(uid, id, side, deltaShares, -deltaBalance, pAfter, now()),
     ]);
     return {shares: deltaShares, credits: -deltaBalance, p_yes: pAfter,
-            unspent: action === "buy" ? Math.max(0, amount + deltaBalance) : 0};
+            unspent: action === "buy" ? Math.max(0, amount + deltaBalance) : 0,
+            unsold: action === "sell" ? Math.max(0, amount + deltaShares) : 0};
   });
 }
 

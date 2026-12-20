@@ -280,9 +280,14 @@ async function marketView(id) {
           "You get ", h("b", null, sh(s) + " shares"), " at an average of " + (spend / s).toFixed(2) +
           " cr. Pays ", h("b", null, cr(s) + " cr"), " if " + state.side.toUpperCase() + ".");
       } else {
-        const s = Math.min(v, held);
+        const other = state.side === "yes" ? "NO" : "YES";
+        const room = qs - (qo - Math.log(99) * m.b); // shares that can be sold before the other side hits 99%
+        if (room < 0.01) { preview.replaceChildren(other + " is already at 99%, so " + state.side.toUpperCase() + " can't be sold right now."); return; }
+        const s = Math.min(v, held, room);
         const got = cost(m.b, qs, qo) - cost(m.b, qs - s, qo);
-        preview.replaceChildren("You receive ", h("b", null, sh(got) + " cr"), " for " + sh(s) + " shares.");
+        preview.replaceChildren(
+          s < Math.min(v, held) && ["Only ", h("b", null, sh(s) + " shares"), " can be sold before " + other + " hits 99%; you keep the rest. "],
+          "You receive ", h("b", null, sh(got) + " cr"), " for " + sh(s) + " shares.");
       }
     };
     input.addEventListener("input", update);

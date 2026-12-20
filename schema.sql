@@ -5,6 +5,16 @@ CREATE TABLE IF NOT EXISTS users (
     notify INTEGER NOT NULL DEFAULT 1,  -- 0 = no notification emails
     anonymous_mode INTEGER NOT NULL DEFAULT 0 CHECK (anonymous_mode IN (0, 1)),
     unsub_token TEXT);                  -- the secret in this person's unsubscribe link
+CREATE TABLE IF NOT EXISTS profiles (
+    user_id INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+    bio TEXT NOT NULL DEFAULT '', class_year INTEGER, major TEXT NOT NULL DEFAULT '',
+    avatar BLOB);
+CREATE TABLE IF NOT EXISTS follows (
+    follower_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    followed_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    PRIMARY KEY (follower_id, followed_id),
+    CHECK (follower_id <> followed_id));
+CREATE INDEX IF NOT EXISTS follows_followed ON follows (followed_id, follower_id);
 CREATE TABLE IF NOT EXISTS markets (
     id INTEGER PRIMARY KEY, question TEXT NOT NULL, description TEXT NOT NULL,
     creator_id INTEGER NOT NULL, b REAL NOT NULL,
@@ -24,7 +34,8 @@ CREATE TABLE IF NOT EXISTS trades (
     side TEXT NOT NULL, shares REAL NOT NULL, credits REAL NOT NULL,
     p_yes_after REAL NOT NULL, ts REAL NOT NULL,
     anonymous INTEGER NOT NULL DEFAULT 0 CHECK (anonymous IN (0, 1)),
-    prices_after_json TEXT);
+    prices_after_json TEXT,
+    peer INTEGER NOT NULL DEFAULT 0 CHECK (peer IN (0, 1)));
 CREATE INDEX IF NOT EXISTS trades_market ON trades (market_id, id);
 CREATE TABLE IF NOT EXISTS outcome_positions (
     user_id INTEGER NOT NULL, market_id INTEGER NOT NULL, outcome_id TEXT NOT NULL,
@@ -62,3 +73,32 @@ CREATE TABLE IF NOT EXISTS portfolio_snapshots (
     user_id INTEGER NOT NULL, day INTEGER NOT NULL, ts REAL NOT NULL,
     value REAL NOT NULL, pnl REAL NOT NULL,
     PRIMARY KEY (user_id, day));
+CREATE TABLE IF NOT EXISTS limit_orders (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    market_id INTEGER NOT NULL,
+    side TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('buy', 'sell')),
+    quantity REAL NOT NULL CHECK (quantity >= 0.01),
+    limit_price REAL NOT NULL CHECK (limit_price BETWEEN 0.01 AND 0.99),
+    anonymous INTEGER NOT NULL CHECK (anonymous IN (0, 1)),
+    filled_quantity REAL NOT NULL DEFAULT 0 CHECK (filled_quantity BETWEEN 0 AND quantity),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'filled', 'cancelled'))
+);
+CREATE INDEX IF NOT EXISTS limit_orders_market ON limit_orders (market_id, id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS limit_orders_user ON limit_orders (user_id) WHERE status = 'pending';
+CREATE TABLE IF NOT EXISTS reputation_votes (
+    market_id INTEGER NOT NULL REFERENCES markets (id) ON DELETE CASCADE,
+    voter_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    truthful INTEGER NOT NULL CHECK (truthful IN (0, 1)),
+    PRIMARY KEY (market_id, voter_id));
+CREATE TABLE IF NOT EXISTS reputation_reports (
+    market_id INTEGER PRIMARY KEY REFERENCES markets (id) ON DELETE CASCADE,
+    reason TEXT NOT NULL, created REAL NOT NULL, reviewed REAL);
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY,
+    group_id INTEGER REFERENCES groups (id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    message TEXT NOT NULL CHECK (length(message) BETWEEN 1 AND 1000),
+    ts REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS chat_messages_room ON chat_messages (group_id, id);

@@ -18,11 +18,11 @@ Carnegie Mellon University.
   `/login` page and makes each person prove they own a university email. The
   app has no passwords: the verified email is the account, and a new person
   only picks a display name.
-- **Markets.** Anyone signed in can create a yes/no question with resolution
-  criteria and a closing date.
-- **Trading.** Prices start at 50% and move as people buy and sell. An
-  automated market maker (LMSR) is always the other side of the trade, so a
-  market works with two people in it.
+- **Markets.** Anyone signed in can create a yes/no or multi-outcome question
+  with resolution criteria and a closing date.
+- **Trading.** Market trades use an automated market maker (LMSR), so trading
+  can start with an empty order book. Limit orders can match with other
+  traders at their chosen prices.
 - **Groups.** Anyone can start a group and share its invite link. A group has
   its own markets and its own leaderboard. A private group's markets are
   visible to its members only.
@@ -121,24 +121,51 @@ recorded visibility. The public feed shows the trade size, time and outcome,
 so observers may correlate public activity with other information. Cauldet
 retains internal ownership and the trader's private access to their positions.
 
+In Settings, users can add or remove a profile photo, bio, class year, and
+major. The leaderboard and the People feed link to public profiles. Anonymous
+mode hides the profile, photo, social connections, and activity in People.
+
+## People
+
+Open a profile to follow or unfollow someone and see their followers and
+following lists. People shows recent market creations and attributed trades
+you have permission to see. The **Following** tab filters the feed to the
+people you follow. Anonymous trades are excluded. Accounts in anonymous mode
+are hidden from other people's connection lists until they make their
+profiles public again.
+
 ## Multiple outcomes
 
 A multi-outcome market offers 3–12 named, mutually exclusive outcomes in a
-single LMSR. Buying or selling an outcome changes every marginal price.
+single LMSR. A trade with the market maker changes every marginal price.
 A price floor of 1% applies to each outcome, and amounts past that limit
 stay with the trader. The winning outcome pays one credit per share.
 Published choices and their IDs are immutable. Binary markets keep their
-original storage and price bounds. A resting order book
-is outside the current LMSR rules. An administrator can void an invalid
+original storage and price bounds. Each outcome has its own bids and asks.
+An administrator can void an invalid
 market with a reason. Each remaining share pays one credit divided by the
 number of outcomes, regardless of outcome, in the same guarded settlement
 batch. This is an equal payout, not a reversal of earlier trades.
 
-Market actions include a CSV download of the public order book. Cauldet uses
-an automated market maker, so there are no resting orders and the CSV contains
-the column headers only. The response supplies the snapshot time in
-`X-Snapshot-Timestamp`. User-supplied text and participant data never enter the
-CSV. The same visibility checks apply to downloads and market details.
+## Order book and limit orders
+
+Use **Limit** on a market to enter a quantity and a maximum buy price or
+minimum sell price per share. Compatible orders for the same outcome match
+at the resting order's price. The best price fills first, with earlier orders
+first at the same price. Orders can fill partially. The market maker can fill
+a remaining order when the entire remaining quantity fits within its limit
+and the market's price bounds. **Market** trades use the automated market maker.
+
+Find unfilled shares under **Portfolio → Pending orders**. Buy orders reserve
+credits for the remaining quantity at the limit price. Sell orders reserve the
+remaining shares. Cancelling or reaching market close releases the reservation.
+Payouts and portfolio valuation continue to include reserved assets.
+
+The market page groups bids and asks by outcome and price. The **Export order
+book as CSV** action includes every available level across all outcomes.
+Market visibility rules apply to the table and download. Public levels display
+aggregate quantities, which can still be correlated with changes in trading
+activity. Executions use the anonymity preference saved on each order.
 
 ## Group access
 
@@ -163,8 +190,7 @@ outcome labels removed.
 Portfolio value is available credits plus holdings marked at current LMSR
 prices. Average acquisition cost is maintained separately for each outcome.
 Sales realize proceeds minus the average cost of the shares sold. Settlement
-realizes the payout minus the remaining cost. There are no fees or reserved
-credits. Returns are relative to the starting credit grant. A discrepancy from
+realizes the payout minus the remaining cost. There are no fees. Total portfolio value includes credits reserved for pending buy orders. Returns are relative to the starting credit grant. A discrepancy from
 the reconstructed trading ledger is shown as other credits.
 
 The Worker processes newly recorded executions into a per-account cost-basis
@@ -174,15 +200,33 @@ Charts show recorded dates only and keep gaps where nobody visited. Historical
 holdings allocation and pre-rollout marks are unavailable. The history table
 shows the 50 most recent trades and settlements.
 
+## Settlement reputation
+
+After a public market is resolved or voided, traders who executed a trade in
+that market can cast one vote on whether the settlement was accurate. Market
+creators cannot vote on their own markets. Each profile starts with 10
+reputation points. Accurate votes add one point and inaccurate votes subtract one.
+
+Creators can report suspected coordinated downvoting from their profile.
+Reports are private to the creator and site admin. An admin can review reports
+in Account administration. Filing or reviewing a report does not change votes.
+
+## Chat
+
+People includes a general chat for signed-in accounts and rooms for the groups
+the current account has joined. Leaving a group removes chat access immediately.
+The panel shows the latest 50 messages and checks for new ones while open.
+Messages from accounts in anonymous mode appear under “Anonymous.”
+
 ## Upgrade an existing deployment
 
 Back up the D1 database and confirm the database binding points to your
 installation. On a database already using migrations 001–003, apply each
-migration from 004 through 008 once in numeric order before deploying the
+migration from 004 through 014 once in numeric order before deploying the
 Worker. Repeat the checks against a staging copy before targeting production.
 
 ```sh
-for migration in migrations/00{4,5,6,7,8}-*.sql; do
+for migration in migrations/00[4-9]-*.sql migrations/01[01234]-*.sql; do
   npx wrangler d1 execute polycmu --remote --file="$migration" || exit 1
 done
 npm run deploy

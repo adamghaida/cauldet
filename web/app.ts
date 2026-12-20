@@ -12,13 +12,14 @@ interface Market {
 }
 interface PricePoint { ts: number; prices: number[]; }
 interface Trade { name: string | null; side: string; shares: number; credits: number; ts: number; }
+interface BookLevel { side: string; action: "buy" | "sell"; price: number; quantity: number; }
 type Position = Record<string, number>;
 interface Holding { market_id: number | null; question: string; status: "open" | "resolved" | "void"; outcome_id: string;
   outcome_name: string; shares: number; price: number; value: number; cost: number; pnl: number; }
 interface Ranked { id: number; name: string; balance: number; net_worth: number; }
 type GroupMode = "public" | "private" | "invite" | "passcode";
 const GROUP_MODES: Record<GroupMode, string> = {
-  public: "Public", private: "Private · approval required", invite: "Invite only", passcode: "Passphrase protected",
+  public: "Public", private: "Private (approval required)", invite: "Invite only", passcode: "Passphrase protected",
 };
 interface Group {
   id: number; name: string; description: string; is_private: boolean; owner: string; members: number; markets: number;
@@ -28,8 +29,20 @@ interface Person {
   id: number; name: string; email: string; is_admin: boolean; notify: boolean; created: number;
   trades: number; last_trade: number | null; groups: number; balance: number; net_worth: number;
 }
+interface Profile { id: number; name: string; bio: string; class_year: number | null; major: string; has_avatar: boolean; }
+type ProfileLink = Pick<Profile, "id" | "name">;
+interface ProfilePage {
+  profile: Profile; followers: ProfileLink[]; following: ProfileLink[]; is_following: boolean;
+  reputation: {starting: number; score: number};
+  reportable_markets: {id: number; question: string; reported: number | null; reviewed: number | null}[];
+}
+interface Activity {
+  kind: "trade" | "market"; ts: number; market_id: number; question: string;
+  person: ProfileLink & {has_avatar: boolean}; shares: number | null; outcome: string | null;
+}
 
 let user: User | null = null, myEmail: string | null = "";
+let accountHasAvatar = false, avatarVersion = 0;
 
 // ---- tiny DOM helper: h("div", {class: "x", onclick: fn}, child, "text") ----
 // Children may be nodes, text, numbers, nothing (null/false, so `cond && h(...)` works), or lists of those.
@@ -101,21 +114,65 @@ function statusTag(m: Market): HTMLElement | null {
 // Where "Sign in" goes: CMU sign-in for a visitor, the display-name step for someone signed in.
 const signInHref = (): string => myEmail ? "#/join" : "/login?next=" + encodeURIComponent(location.hash.slice(1) || "/");
 const signInText = (): string => myEmail ? "Join" : "Sign in";
+const avatarUrl = (id: number): string => "/api/profiles/" + id + "/avatar"
+  + (id === user?.id && avatarVersion ? "?v=" + avatarVersion : "");
+
+function avatar(name: string, src: string): HTMLElement {
+  return src ? h("img", {class: "avatar", src, alt: ""})
+    : h("span", {class: "avatar initials", "aria-hidden": "true"}, Array.from(name)[0]?.toLocaleUpperCase() ?? "");
+}
 
 // ---- header ----
+function accountWidget(me: User): HTMLElement {
+  const trigger = h("summary", {class: "btn account-name", "aria-label": `Account menu for ${me.name}`},
+    avatar(me.name, accountHasAvatar ? avatarUrl(me.id) : ""), h("span", null, me.name));
+  const widget = h("details", {class: "actions account-widget", onfocusout: e => {
+    if (!widget.contains((e as FocusEvent).relatedTarget as Node | null)) widget.open = false;
+  }, onkeydown: e => {
+    if ((e as KeyboardEvent).key === "Escape" && widget.open) {
+      widget.open = false;
+      trigger.focus();
+    }
+  }}, trigger, h("div", {class: "action-list"},
+    h("a", {class: "btn", href: "#/u/" + me.id}, "View profile"),
+    h("a", {class: "btn", href: "#/portfolio"}, "Portfolio"),
+    h("a", {class: "btn", href: "#/settings"}, "Settings"),
+    h("a", {class: "btn", href: "/logout"}, "Log out")));
+  return widget;
+}
+
 function renderBar(): void {
   const route = location.hash.slice(1) || "/";
-  const link = (href: string, text: string) => h("a", {href: "#" + href, class: route === href ? "on" : "", "aria-current": route === href ? "page" : undefined}, text);
+  const link = (href: string, text: string) => {
+    const active = route === href || (href === "/people" && route === "/people/following");
+    return h("a", {href: "#" + href, class: active ? "on" : "", "aria-current": active ? "page" : undefined}, text);
+  };
+  const themeControl = h("button", {type: "button", class: "theme-toggle", "aria-label": "Dark mode", onclick: () => {
+    const theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem("cauldet-theme", theme); } catch {}
+    updateThemeControl();
+  }});
+  function updateThemeControl() {
+    const dark = document.documentElement.dataset.theme === "dark";
+    themeControl.setAttribute("aria-pressed", String(dark));
+    themeControl.title = dark ? "Switch to light mode" : "Switch to dark mode";
+    themeControl.replaceChildren(svgEl("svg", {viewBox: "0 0 24 24", width: 18, height: 18,
+      "aria-hidden": "true", fill: "none", stroke: "currentColor", "stroke-width": 1.8, "stroke-linecap": "round"},
+      svgEl("path", {d: dark
+        ? "M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4m0-14.2-1.4 1.4M6.3 17.7l-1.4 1.4M16 12a4 4 0 1 0-8 0 4 4 0 0 0 8 0"
+        : "M20.9 13.35A9 9 0 0 1 10.65 3.1a9 9 0 1 0 10.25 10.25Z"})));
+  }
+  updateThemeControl();
   byId("bar").replaceChildren(...flatten([
     h("a", {href: "#/", class: "logo"}, "cauldet"),
-    h("nav", null, link("/", "Markets"), link("/groups", "Groups"), link("/leaderboard", "Leaderboard"),
+    h("nav", null, link("/", "Markets"), link("/groups", "Groups"), link("/people", "People"), link("/leaderboard", "Leaderboard"),
       user && link("/portfolio", "Portfolio"),
-      user && user.is_admin && link("/admin", "People")),
+      user && user.is_admin && link("/admin", "Admin")),
     user
-      ? h("div", {class: "who"}, h("span", {class: "bal"}, cr(user.balance) + " cr"),
-          h("a", {href: "#/settings", title: "Settings"}, user.name + (user.is_admin ? " (admin)" : "")),
-          h("a", {href: "/logout", style: "color:var(--muted)"}, "Log out"))
-      : h("div", {class: "who"}, h("a", {href: signInHref(), class: "btn primary"}, signInText()))]));
+      ? h("div", {class: "who signed-in"}, h("span", {class: "bal"}, cr(user.balance) + " cr"),
+          accountWidget(user), themeControl)
+      : h("div", {class: "who"}, themeControl, h("a", {href: signInHref(), class: "btn primary"}, signInText()))]));
 }
 
 // ---- views ----
@@ -160,9 +217,9 @@ function marketCard(m: Market, inGroup = false): HTMLElement {
       m.status === "open" && (m.type === "multi" ? [...m.outcomes].sort((a, b) => b.price - a.price) : m.outcomes).slice(0, 3).map(o =>
         h("span", {class: "tag " + o.id}, o.name + " " + pct(o.price))),
       m.status === "open" && m.outcomes.length > 3 && h("span", {class: "meta"}, "+" + (m.outcomes.length - 3) + " outcomes")),
-    h("div", {class: "meta"}, (m.group && !inGroup ? m.group.name + " · " : "") +
-      cr(m.volume) + " cr volume · " + m.traders + " trader" + (m.traders === 1 ? "" : "s") +
-      (m.status === "open" ? " · closes " + when(m.closes_at) : "")));
+    h("div", {class: "meta"}, (m.group && !inGroup ? m.group.name + ", " : "") +
+      cr(m.volume) + " cr volume, " + m.traders + " trader" + (m.traders === 1 ? "" : "s") +
+      (m.status === "open" ? ", closes " + when(m.closes_at) : "")));
 }
 
 function marketList(markets: Market[], emptyText: string, inGroup = false): Kid[] {
@@ -178,7 +235,7 @@ function rankTable(rows: Ranked[], startBalance: number): HTMLElement {
     rows.map((r, i) => {
       const profit = r.net_worth - startBalance;
       return h("tr", {style: user && r.id === user.id ? "font-weight:700" : ""},
-        h("td", null, i + 1), h("td", null, r.name),
+        h("td", null, i + 1), h("td", null, h("a", {class: "profile-link", href: "#/u/" + r.id}, r.name)),
         h("td", {class: "num"}, cr(r.net_worth) + " cr"),
         h("td", {class: "num " + (profit > 0.5 ? "up" : profit < -0.5 ? "down" : "")}, (profit > 0.5 ? "+" : "") + cr(profit)));
     }));
@@ -238,11 +295,46 @@ function chart(history: PricePoint[], index: number, name: string, end: number):
 }
 
 async function marketView(id: string): Promise<HTMLElement> {
-  const {market: m, history, trades, position, can_resolve} = await api<{
-    market: Market; history: PricePoint[]; trades: Trade[]; position: Position; can_resolve: boolean}>("/markets/" + id);
-  document.title = m.question + " · Cauldet";
+  const path = "/markets/" + id;
+  const {market: m, history, trades, order_book, position, available_position, available_balance, can_resolve, reputation_vote} = await api<{
+    market: Market; history: PricePoint[]; trades: Trade[]; position: Position; available_position: Position;
+    order_book: BookLevel[]; available_balance: number | null; can_resolve: boolean;
+    reputation_vote: {truthful: number | null} | null}>(path);
+  document.title = m.question + " - Cauldet";
+  if (user && available_balance !== null) user.balance = available_balance;
   const tradable = m.status === "open" && !isClosed(m);
   const state: {action: "buy" | "sell"; index: number} = {action: "buy", index: 0};
+  let levels = order_book;
+  const book = h("div", {class: "book-levels"});
+  const bookStatus = h("p", {class: "hint", role: "status"});
+  const refreshBook = h("button", {type: "button", onclick: async () => {
+    refreshBook.disabled = true;
+    try {
+      levels = (await api<{order_book: BookLevel[]}>(path)).order_book;
+      drawBook("Order book updated.");
+    } catch (e) { bookStatus.textContent = messageOf(e); }
+    finally { refreshBook.disabled = false; }
+  }}, "Refresh");
+  function drawBook(message = "") {
+    const outcome = m.outcomes[state.index]!;
+    const matching = levels.filter(level => level.side === outcome.id);
+    let truncated = false;
+    book.replaceChildren(...(["buy", "sell"] as const).map(action => {
+      const rows = matching.filter(level => level.action === action);
+      truncated ||= rows.length > 8;
+      const label = action === "buy" ? "Bids" : "Asks";
+      return h("section", null, h("h3", null, label), rows.length
+        ? h("table", {"aria-label": label + " for " + outcome.name},
+          h("thead", null, h("tr", null, h("th", {scope: "col"}, "Price (cr)"), h("th", {scope: "col", class: "num"}, "Shares"))),
+          h("tbody", null, rows.slice(0, 8).map(level => h("tr", null,
+            h("td", null, level.price),
+            h("td", {class: "num"}, level.quantity.toLocaleString(undefined, {maximumFractionDigits: 8}))))))
+        : h("p", {class: "meta"}, "No " + label.toLowerCase() + "."));
+    }));
+    bookStatus.textContent = [message, truncated && "Showing the best eight prices per side. The CSV includes all levels."]
+      .filter(Boolean).join(" ");
+  }
+  drawBook();
   const values = m.outcomes.map(o => o.price);
   const graph = h("div");
   function drawChart() {
@@ -259,16 +351,21 @@ async function marketView(id: string): Promise<HTMLElement> {
   function selectOutcome(index: number) {
     state.index = index;
     drawChart();
+    drawBook();
     drawPanel();
   }
-  let submitting = false;
+  let submitting = false, useLimit = false;
   let anonymous = user?.anonymous_mode ?? false;
   const controls = h("div");
   const actions = segmented("Trade action", ["Buy", "Sell"], index => {
     state.action = index === 0 ? "buy" : "sell";
     drawPanel();
   });
-  const panel = h("div", {class: "card"}, tradable && user && actions, selector, controls);
+  const orderType = segmented("Order type", ["Market", "Limit"], index => {
+    useLimit = index === 1;
+    drawPanel();
+  });
+  const panel = h("div", {class: "card"}, tradable && user && [actions, orderType], selector, controls);
 
   function drawPanel(): void {
     if (!tradable) {
@@ -285,7 +382,11 @@ async function marketView(id: string): Promise<HTMLElement> {
     }
     const me = user;
     const outcome = m.outcomes[state.index]!;
-    const held = position[outcome.id] ?? 0;
+    const held = available_position[outcome.id] ?? 0;
+    if (useLimit) {
+      drawLimitPanel(me, outcome, held);
+      return;
+    }
     const {buyCredits: fits, sellShares: room} = tradeLimits(m.b, values, state.index);
     const input = h("input", {type: "number", min: "0", step: "any", inputmode: "decimal",
       placeholder: state.action === "buy" ? "Credits to spend" : "Shares to sell"});
@@ -345,12 +446,59 @@ async function marketView(id: string): Promise<HTMLElement> {
       h("div", {class: "hint"}, state.action === "buy"
         ? ["Balance: " + cr(me.balance) + " cr. ", fits >= 1 && me.balance >= 1 && h("button", {class: "link",
             onclick: () => { input.value = String(Math.floor(Math.min(me.balance, fits) * 100) / 100); update(); }}, "Max")]
-        : ["You hold " + sh(held) + " " + outcome.name + " shares. ",
+        : [sh(held) + " " + outcome.name + " shares available. ",
            held > 0 && h("button", {class: "link", onclick: () => { input.value = String(held); update(); }}, "Sell all")]),
       preview, h("label", {class: "check"}, h("input", {type: "checkbox", checked: anonymous,
         onchange: e => { anonymous = (e.target as HTMLInputElement).checked; }}), "Trade anonymously"), go, err);
   }
+  function drawLimitPanel(me: User, outcome: ListedOutcome, available: number) {
+    const isBuy = state.action === "buy";
+    const quantity = h("input", {type: "number", min: ".01", step: "any", inputmode: "decimal", required: true});
+    const price = h("input", {type: "number", min: ".01", max: ".99", step: "any", inputmode: "decimal", required: true});
+    const preview = h("p", {class: "hint", role: "status"});
+    const error = h("p", {class: "err", role: "status"});
+    const button = h("button", {class: "primary", disabled: true}, isBuy ? "Place limit buy" : "Place limit sell");
+    const update = () => {
+      const shares = quantity.valueAsNumber, limit = price.valueAsNumber;
+      const valid = quantity.checkValidity() && price.checkValidity();
+      const reserve = shares * limit;
+      const affordable = isBuy ? reserve <= me.balance + 1e-9 : shares <= available + 1e-9;
+      button.disabled = !valid || !affordable || submitting;
+      preview.textContent = !valid ? "" : !affordable ? (isBuy ? "Insufficient available credits." : "Insufficient available shares.")
+        : isBuy ? `Reserves up to ${sh(reserve)} cr.` : `Reserves ${sh(shares)} shares.`;
+    };
+    quantity.addEventListener("input", update);
+    price.addEventListener("input", update);
+    controls.replaceChildren(h("form", {onsubmit: async e => {
+      e.preventDefault();
+      if (submitting || button.disabled) return;
+      submitting = button.disabled = true;
+      try {
+        const result = await api<{status: string; balance: number; filled_quantity: number}>(`/markets/${id}/limit-orders`, {
+          side: outcome.id, action: isBuy ? "buy" : "sell", quantity: quantity.valueAsNumber,
+          limit_price: price.valueAsNumber, anonymous,
+        });
+        if (user) user.balance = result.balance;
+        byId("feedback").replaceChildren(result.status === "filled" ? "Limit order filled." :
+          result.filled_quantity > 0 ? `${sh(result.filled_quantity)} shares filled. The rest are pending. ` : "Limit order placed. ",
+          ...(result.status === "filled" ? [] : [h("a", {href: "#/portfolio"}, "View pending orders")]));
+        if (location.hash === "#/m/" + id) void render();
+      } catch (e) {
+        submitting = false;
+        update();
+        error.textContent = messageOf(e);
+      }
+    }},
+    h("p", {class: "hint"}, "Matches at your price or better. Unfilled shares can stay open until trading closes."),
+    h("p", {class: "hint"}, isBuy ? `${sh(me.balance)} cr available.` : `${sh(available)} ${outcome.name} shares available.`),
+    field("Shares", quantity), field(isBuy ? "Maximum price per share (cr)" : "Minimum price per share (cr)", price),
+    preview, h("label", {class: "check"}, h("input", {type: "checkbox", checked: anonymous,
+      onchange: e => { anonymous = (e.target as HTMLInputElement).checked; }}), "Trade anonymously"),
+    button, error));
+  }
+
   drawPanel();
+  const rating = reputation_vote && settlementRating(path, reputation_vote.truthful);
 
   const reason = h("textarea", {rows: 2, required: true, maxlength: 500});
   const resolutionStatus = h("p", {class: "err", role: "status"});
@@ -371,7 +519,7 @@ async function marketView(id: string): Promise<HTMLElement> {
     h("div", {class: "seg"}, m.outcomes.map(o => h("button", {onclick: () => {
       if (confirm("Resolve this market " + o.name + "?")) void settle(o.id);
     }}, "Resolve " + o.name))),
-    h("details", null, h("summary", null, "Void market"),
+    h("details", {class: "disclosure"}, h("summary", null, "Void market"),
       h("form", {onsubmit: e => {
         e.preventDefault();
         if (confirm("Void this market and pay all shares equally?")) void settle("void", reason.value);
@@ -400,7 +548,7 @@ async function marketView(id: string): Promise<HTMLElement> {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       menu.open = false;
       menuButton.focus();
-      exportStatus.textContent = "Order book exported · no resting orders";
+      exportStatus.textContent = "Order book exported.";
     } catch (e) { exportStatus.textContent = messageOf(e); }
     finally { download.disabled = false; }
   }}, "Export order book as CSV");
@@ -414,26 +562,48 @@ async function marketView(id: string): Promise<HTMLElement> {
   }}, menuButton, h("div", {class: "action-list"}, share, download));
   return h("div", null,
     h("div", {class: "head"}, h("h1", {class: "q"}, m.question), menu),
-    h("p", {class: "sub"}, m.group && [h("a", {href: "#/g/" + m.group.id, style: "text-decoration:underline;text-underline-offset:3px"}, m.group.name), " · "],
-      "By " + m.creator + " · " + cr(m.volume) + " cr volume · " +
+    h("p", {class: "sub"}, m.group && [h("a", {href: "#/g/" + m.group.id, style: "text-decoration:underline;text-underline-offset:3px"}, m.group.name), ", "],
+      (m.group ? "by " : "By ") + m.creator + ", " + cr(m.volume) + " cr volume, " +
       (m.status === "open" ? (isClosed(m) ? "closed " : "closes ") + when(m.closes_at) : m.status === "void" ? "voided" : "resolved"), " ", exportStatus),
     h("div", {class: "two detail"},
       h("div", {class: "stack"},
         h("div", {class: "card market-chart"}, graph),
-        h("div", {class: "card"}, h("h2", null, "Order book"), h("p", {class: "meta"}, "Trades fill immediately against the automated market maker. There are no resting orders.")),
+        h("section", {class: "card"}, h("div", {class: "head"}, h("h2", null, "Order book"), tradable && refreshBook),
+          h("p", {class: "meta"}, tradable ? "Resting limit orders. Market orders use the market maker." : "Trading closed."),
+          tradable && [book, bookStatus]),
         m.description && h("div", {class: "card"}, h("h2", null, "Resolution criteria"), h("div", {class: "desc"}, m.description)),
         h("div", {class: "card"}, h("h2", null, "Recent trades"),
           trades.length ? h("table", null, trades.map(t => h("tr", null,
             h("td", null, t.name ?? "Anonymous"),
             h("td", null, t.shares > 0 ? "bought " : "sold ", h("span", {class: "tag " + t.side}, OUTCOME(m, t.side))),
             h("td", {class: "num"}, sh(Math.abs(t.shares)) + " sh"),
-            h("td", {class: "num"}, cr(Math.abs(t.credits)) + " cr"))))
-          : h("div", {class: "meta"}, "No trades yet.")), resolveCard),
+            h("td", {class: "num"}, sh(Math.abs(t.credits)) + " cr"))))
+          : h("div", {class: "meta"}, "No trades yet.")), rating, resolveCard),
       h("div", {class: "stack"},
         panel,
         m.outcomes.some(o => (position[o.id] ?? 0) > .005) && h("div", {class: "card"}, h("h2", null, "Your positions"),
           m.outcomes.filter(o => (position[o.id] ?? 0) > .005).map(o =>
             h("div", null, h("span", {class: "tag " + o.id}, o.name), " " + sh(position[o.id]!) + " shares"))))));
+}
+
+function settlementRating(path: string, saved: number | null) {
+  const status = h("p", {class: "hint", role: "status"}, saved === null ? "" :
+    saved ? "You voted accurate." : "You voted inaccurate.");
+  const buttons = [true, false].map(truthful => h("button", {type: "button", onclick: async () => {
+    for (const button of buttons) button.disabled = true;
+    try {
+      await api(path + "/reputation-vote", {truthful});
+      controls.replaceChildren();
+      status.textContent = truthful ? "You voted accurate." : "You voted inaccurate.";
+    } catch (e) {
+      status.textContent = messageOf(e);
+      for (const button of buttons) button.disabled = false;
+    }
+  }}, truthful ? "Accurate" : "Inaccurate"));
+  const controls = h("div", {class: "seg"}, saved === null && buttons);
+  return h("section", {class: "card"}, h("h2", null, "Rate this settlement"),
+    saved === null && h("p", {class: "meta"}, "Did the settlement follow the published criteria and available evidence? You can vote once. Your vote counts toward the creator’s reputation."),
+    controls, status);
 }
 
 let fieldId = 0;
@@ -475,7 +645,7 @@ async function newMarketView(groupId?: string): Promise<HTMLElement> {
   const d = h("textarea", {rows: "4", maxlength: "2000", placeholder: "Exactly what counts as YES, and what source settles it."});
   const def = new Date(Date.now() + 14 * 864e5 - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
   const c = h("input", {type: "datetime-local", value: def});
-  const type = h("select", null, h("option", {value: "binary"}, "Binary · Yes or No"),
+  const type = h("select", null, h("option", {value: "binary"}, "Yes or No"),
     h("option", {value: "multi"}, "Multiple outcomes"));
   const choices = h("fieldset", {class: "choices", hidden: true, disabled: true});
   const names = ["", "", ""];
@@ -554,7 +724,7 @@ function performanceChart(points: Snapshot[], metric: "value" | "pnl"): HTMLElem
     const timestamp = new Date(point.ts * 1000).toLocaleString();
     marker.setAttribute("cx", String(x(point.ts)));
     marker.setAttribute("cy", String(y(point[metric])));
-    details.textContent = timestamp + " · " + money(point[metric]);
+    details.textContent = timestamp + ", " + money(point[metric]);
     slider.value = String(index);
     slider.setAttribute("aria-valuetext", details.textContent);
   }
@@ -569,7 +739,7 @@ function performanceChart(points: Snapshot[], metric: "value" | "pnl"): HTMLElem
     if (index > 0 && ts - points[index - 1]!.ts < points[index]!.ts - ts) index--;
     select(index);
   });
-  const percent = metric === "value" && first.value > 0 ? ` · ${(change / first.value * 100).toFixed(2)}%` : "";
+  const percent = metric === "value" && first.value > 0 ? ` (${(change / first.value * 100).toFixed(2)}%)` : "";
   return h("div", null, h("p", {class: pnlClass(change)}, signedCredits(change) + percent), svg, slider, details);
 }
 
@@ -579,7 +749,7 @@ function allocation(positions: Holding[], total: number): HTMLElement {
   const segments = positions.filter(position => position.value > 0).map((position, index) => {
     const share = 100 * position.value / total;
     const color = `hsl(${((position.market_id ?? index) * 137 + position.outcome_id.length * 17
-      + (position.outcome_id.charCodeAt(position.outcome_id.length - 1) || 0) * 43) % 360} 47% 42%)`;
+      + (position.outcome_id.charCodeAt(position.outcome_id.length - 1) || 0) * 43) % 360} 47% var(--allocation-lightness))`;
     const stop = `${color} ${start}% ${start + share}%`;
     start += share;
     return {position, color, stop, share};
@@ -592,17 +762,34 @@ function allocation(positions: Holding[], total: number): HTMLElement {
     h("ul", {class: "allocation-legend"}, segments.map(({position, color, share}) =>
       h("li", null, h("button", {type: "button", onclick: () => {
         center.textContent = amountText(position.value);
-        detail.textContent = position.question + " · " + position.outcome_name + " · " + amountText(position.value) + " · " + share.toFixed(2) + "%";
+        detail.textContent = `${position.question} (${position.outcome_name}) ${amountText(position.value)}, ${share.toFixed(2)}%`;
       }}, h("span", {class: "swatch", style: "background:" + color, "aria-hidden": "true"}),
-      h("span", null, position.question + " · " + position.outcome_name), h("span", null, share.toFixed(1) + "%"))))));
+      h("span", null, `${position.question} (${position.outcome_name})`), h("span", null, share.toFixed(1) + "%"))))));
 }
 
 async function portfolioView(): Promise<HTMLElement> {
   if (!user) { location.replace(signInHref()); return h("div"); }
-  const portfolio = await api<{positions: Holding[]; balance: number; holdings: number; value: number;
+  const portfolio = await api<{positions: Holding[]; balance: number; reserved: number; holdings: number; value: number;
+    pending_orders: {id: number; action: "buy" | "sell"; quantity: number; limit_price: number; anonymous: boolean;
+      question: string; market_id: number | null; outcome: string}[];
     realized: number; unrealized: number; pnl: number; return_percent: number; other_credits: number; history: Snapshot[];
     transactions: {label: string | null; outcome_name: string | null; event: string; shares: number | null; credits: number; ts: number}[];
   }>("/portfolio");
+  if (user) user.balance = portfolio.balance;
+  const orderError = h("p", {class: "err", role: "status"});
+  const cancelOrder = async (event: Event, id: number) => {
+    const button = event.currentTarget as HTMLButtonElement;
+    button.disabled = true;
+    try {
+      const result = await api<{balance: number}>(`/limit-orders/${id}/cancel`, {});
+      if (user) user.balance = result.balance;
+      byId("feedback").textContent = "Limit order cancelled.";
+      if (location.hash === "#/portfolio") void render();
+    } catch (e) {
+      orderError.textContent = messageOf(e);
+      button.disabled = false;
+    }
+  };
   const open = portfolio.positions.filter(p => p.status === "open");
   const stat = (label: string, v: number, signed = false) => h("div", {class: "card"},
     h("div", {class: "meta"}, label), h("div", {class: "pct " + (signed ? pnlClass(v) : "")}, signed ? signedCredits(v) : amountText(v)));
@@ -617,8 +804,9 @@ async function portfolioView(): Promise<HTMLElement> {
   update();
   return h("div", {class: "stack"},
     h("div", null, h("h1", null, "Portfolio"), h("p", {class: pnlClass(portfolio.pnl)},
-      "All-time P&L " + signedCredits(portfolio.pnl) + " · " + portfolio.return_percent.toFixed(2) + "%")),
+      "All-time P&L " + signedCredits(portfolio.pnl) + " (" + portfolio.return_percent.toFixed(2) + "%)")),
     h("div", {class: "stats"}, stat("Portfolio value", portfolio.value), stat("Available balance", portfolio.balance),
+      portfolio.reserved > 0 && stat("Reserved credits", portfolio.reserved),
       stat("Holdings value", portfolio.holdings), stat("Realized P&L", portfolio.realized, true),
       stat("Unrealized P&L", portfolio.unrealized, true),
       Math.abs(portfolio.other_credits) > .005 && stat("Other credits", portfolio.other_credits, true)),
@@ -636,18 +824,27 @@ async function portfolioView(): Promise<HTMLElement> {
           h("th", {class: "num"}, "Value"), h("th", {class: "num"}, "P&L")),
         open.map(p => h("tr", null,
           h("td", null, p.market_id ? h("a", {href: "#/m/" + p.market_id}, p.question) : p.question,
-            h("div", {class: "meta"}, p.outcome_name + " · " + pct(p.price))),
+            h("div", {class: "meta"}, p.outcome_name + " (" + pct(p.price) + ")")),
           h("td", {class: "num"}, sh(p.shares)), h("td", {class: "num"}, amountText(p.value)),
           h("td", {class: "num " + pnlClass(p.pnl)}, signedCredits(p.pnl)))))
       : h("p", {class: "meta"}, "No open positions.")),
-    h("section", {class: "card"}, h("h2", null, "Open orders"),
-      h("p", {class: "meta"}, "Trades execute immediately. Cauldet holds no open orders or reserved funds.")),
+    h("section", {class: "card"}, h("h2", null, "Pending orders"),
+      portfolio.pending_orders.length ? h("table", null,
+        h("tr", null, h("th", null, "Market / outcome"), h("th", null, "Order"), h("th", null, "Action")),
+        portfolio.pending_orders.map(order => h("tr", null,
+          h("td", null, order.market_id ? h("a", {href: "#/m/" + order.market_id}, order.question) : order.question,
+            h("div", {class: "meta"}, order.outcome)),
+          h("td", null, (order.action === "buy" ? "Buy " : "Sell ") + sh(order.quantity) + " sh remaining",
+            h("div", {class: "meta"}, sh(order.limit_price) + " cr / sh" + (order.anonymous ? " (anonymous)" : ""))),
+          h("td", null, h("button", {type: "button", "aria-label": "Cancel " + order.action + " order for " + order.outcome,
+            onclick: e => cancelOrder(e, order.id)}, "Cancel")))))
+        : h("p", {class: "meta"}, "No pending limit orders."), orderError),
     h("section", {class: "card"}, h("h2", null, "Recent transactions"),
       portfolio.transactions.length ? h("table", null,
         h("tr", null, h("th", null, "Transaction"), h("th", {class: "num"}, "Date"), h("th", {class: "num"}, "Credits")),
         portfolio.transactions.map(t => h("tr", null,
           h("td", null, t.event + (t.shares === null ? "" : " " + sh(Math.abs(t.shares)) + " shares"),
-            h("div", {class: "meta"}, (t.label ?? "Restricted market") + (t.outcome_name ? " · " + t.outcome_name : ""))),
+            h("div", {class: "meta"}, (t.label ?? "Restricted market") + (t.outcome_name ? " (" + t.outcome_name + ")" : ""))),
           h("td", {class: "num"}, when(t.ts)), h("td", {class: "num " + pnlClass(t.credits)}, signedCredits(t.credits)))))
       : h("p", {class: "meta"}, "No trades or settlements yet.")));
 }
@@ -660,9 +857,321 @@ async function leaderboardView(): Promise<HTMLElement> {
     h("div", {class: "card"}, rankTable(leaderboard, start_balance)));
 }
 
+function personLink(person: ProfileLink): HTMLAnchorElement {
+  return h("a", {class: "profile-link", href: "#/u/" + person.id}, person.name);
+}
+
+function reputationReport(reportable_markets: ProfilePage["reportable_markets"]) {
+  const reviews = h("ul", {class: "reputation-reports"});
+  const markets = h("select", {required: true});
+  const reason = h("textarea", {required: true, minlength: 10, maxlength: 1000, rows: 3});
+  const status = h("p", {class: "hint", role: "status"});
+  const submit = h("button", {type: "submit"}, "Send report");
+  const form = h("form", {onsubmit: async e => {
+    e.preventDefault();
+    submit.disabled = true;
+    const market = reportable_markets.find(m => String(m.id) === markets.value && m.reported === null);
+    if (!market) { submit.disabled = false; return; }
+    try {
+      await api(`/markets/${market.id}/reputation-report`, {reason: reason.value});
+      market.reported = Date.now() / 1000;
+      reason.value = "";
+      drawReports();
+      status.textContent = "Report sent for admin review.";
+    } catch (e) { status.textContent = messageOf(e); }
+    finally { submit.disabled = false; }
+  }}, field("Market", markets), field("What makes you suspect coordinated voting?", reason), submit);
+  function drawReports() {
+    const choices = reportable_markets.filter(m => m.reported === null);
+    markets.replaceChildren(...choices.map(m => h("option", {value: m.id}, m.question)));
+    form.hidden = choices.length === 0;
+    reviews.replaceChildren(...reportable_markets.filter(m => m.reported !== null).map(m =>
+      h("li", null, h("a", {class: "profile-link", href: "#/m/" + m.id}, m.question),
+        h("span", {class: "meta"}, m.reviewed ? "Reviewed" : "Awaiting review"))));
+    reviews.hidden = !reviews.childElementCount;
+  }
+  drawReports();
+  return h("details", {class: "disclosure reputation-report"}, h("summary", null, "Report suspected vote brigading"),
+      h("p", {class: "meta"}, "Reports go to the site admin. Sending one does not change your score."),
+      !reportable_markets.length && h("p", {class: "meta"}, "You can report a settled public market you created that received an inaccurate vote."),
+      form, reviews, status);
+}
+
+async function peopleView(following: boolean): Promise<HTMLElement> {
+  if (following && !user) {
+    return h("div", {class: "wide"}, h("h1", null, "People"),
+      h("a", {href: signInHref(), class: "btn primary"}, signInText() + " to follow people"));
+  }
+  const {activity} = await api<{activity: Activity[]}>("/people/" + (following ? "following" : "recent"));
+  const chat = peopleChat();
+  return h("div", null, h("h1", null, "People"),
+    h("div", {class: "seg people-controls"},
+      user && [
+      h("a", {class: "btn" + (following ? "" : " on"), href: "#/people", "aria-current": following ? undefined : "page"}, "Recent activity"),
+      h("a", {class: "btn" + (following ? " on" : ""), href: "#/people/following", "aria-current": following ? "page" : undefined}, "Following")],
+      h("button", {class: "chat-shortcut", type: "button", onclick: () => {
+        chat.focus({preventScroll: true});
+        chat.scrollIntoView({block: "start"});
+      }}, "Go to chat")),
+    h("div", {class: "two people-layout"},
+    h("section", {"aria-label": following ? "Following" : "Recent activity"},
+    activity.length ? h("ul", {class: "card activity-list"}, activity.map(event =>
+      h("li", null, avatar(event.person.name, event.person.has_avatar ? avatarUrl(event.person.id) : ""),
+        h("div", null, h("p", null, personLink(event.person), event.shares === null ? " created " :
+          ` ${event.shares > 0 ? "bought" : "sold"} ${sh(Math.abs(event.shares))} ${event.outcome} shares on `,
+          h("a", {href: "#/m/" + event.market_id, class: "activity-market"}, event.question)),
+        h("time", {class: "meta", datetime: new Date(event.ts * 1000).toISOString()}, when(event.ts))))))
+      : h("p", {class: "card meta"}, following ? "Follow someone from their profile to see their activity here." : "No recent activity.")),
+    chat));
+}
+
+function peopleChat(): HTMLElement {
+  const panel = h("aside", {class: "card chat-panel", tabindex: -1, "aria-labelledby": "people-chat-title"},
+    h("h2", {id: "people-chat-title"}, "Chat"));
+  if (!user) {
+    panel.append(h("a", {class: "btn", href: signInHref()}, signInText() + " to chat"));
+    return panel;
+  }
+  const roomSelect = h("select", null, h("option", {value: "general"}, "General"));
+  const log = h("ol", {class: "chat-log", tabindex: 0, "aria-label": "Chat messages"});
+  const composer = h("textarea", {rows: 2, maxlength: 1000, required: true});
+  const send = h("button", {class: "primary", type: "submit", disabled: true}, "Send");
+  const status = h("p", {class: "hint", role: "status"});
+  const drafts = new Map<string, string>();
+  let room = "general", request = 0, displayed = "", ready = false, sending = false;
+
+  function updateComposer() {
+    composer.disabled = !ready || sending;
+    send.disabled = composer.disabled || !composer.value.trim();
+    roomSelect.disabled = sending;
+  }
+  async function refresh(scrollToEnd = false) {
+    const seq = ++request;
+    try {
+      const {messages} = await api<{messages: {id: number; message: string; ts: number; own: number; name: string | null}[]}>
+        ("/chat/" + room);
+      if (seq !== request) return;
+      const snapshot = JSON.stringify(messages);
+      if (snapshot !== displayed) {
+        const atEnd = scrollToEnd || !displayed || log.scrollHeight - log.scrollTop - log.clientHeight < 32;
+        const items = messages.map(message => {
+          const time = new Date(message.ts * 1000);
+          return h("li", {class: "chat-message"}, h("div", {class: "chat-message-heading"},
+            h("strong", null, message.own ? "You" : message.name ?? "Anonymous"),
+            h("time", {class: "meta", datetime: time.toISOString()}, time.toLocaleString(undefined, {dateStyle: "short", timeStyle: "short"}))),
+          h("p", {class: "desc"}, message.message));
+        });
+        log.replaceChildren(...(items.length ? items : [h("li", {class: "meta"}, "No messages yet.")]));
+        displayed = snapshot;
+        if (atEnd) log.scrollTop = log.scrollHeight;
+      }
+      if (!ready) status.textContent = "";
+      ready = true;
+    } catch (e) {
+      if (seq !== request) return;
+      ready = false;
+      displayed = "";
+      log.replaceChildren();
+      status.textContent = messageOf(e);
+    }
+    updateComposer();
+  }
+  async function poll() {
+    if (!panel.isConnected) return;
+    if (!document.hidden && !sending) await refresh();
+    window.setTimeout(poll, 5000);
+  }
+  roomSelect.addEventListener("change", () => {
+    drafts.set(room, composer.value);
+    room = roomSelect.value;
+    composer.value = drafts.get(room) ?? "";
+    displayed = "";
+    ready = false;
+    log.replaceChildren();
+    status.textContent = "Loading messages…";
+    updateComposer();
+    void refresh(true);
+  });
+  composer.addEventListener("input", updateComposer);
+  panel.append(field("Chat room", roomSelect), log, status, h("form", {onsubmit: async e => {
+    e.preventDefault();
+    const message = composer.value.trim();
+    if (!ready || sending || !message) return;
+    sending = true;
+    updateComposer();
+    try {
+      await api("/chat/" + room, {message});
+      composer.value = "";
+      status.textContent = "Message sent.";
+      await refresh(true);
+    } catch (e) { status.textContent = messageOf(e); }
+    finally { sending = false; updateComposer(); }
+  }}, field("Message", composer), send));
+  void api<{groups: Group[]}>("/groups").then(({groups}) => {
+    const rooms = groups.filter(group => group.is_member);
+    if (rooms.length) roomSelect.append(h("optgroup", {label: "Group chats"},
+      rooms.map(group => h("option", {value: group.id}, group.name))));
+  }).catch(e => { status.textContent = messageOf(e); });
+  updateComposer();
+  status.textContent = "Loading messages…";
+  void refresh(true);
+  window.setTimeout(poll, 5000);
+  return panel;
+}
+
 // ---- settings ----
-function settingsView(): HTMLElement {
+async function resizeProfilePhoto(file: File): Promise<string> {
+  if (file.size > 15_000_000) throw new Error("Choose a photo under 15 MB.");
+  const picture = await createImageBitmap(file);
+  try {
+    const canvas = h("canvas", {width: 256, height: 256});
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("This browser couldn't prepare the photo.");
+    const size = Math.min(picture.width, picture.height);
+    context.fillStyle = "white";
+    context.fillRect(0, 0, 256, 256);
+    context.drawImage(picture, (picture.width - size) / 2, (picture.height - size) / 2, size, size, 0, 0, 256, 256);
+    const image = canvas.toDataURL("image/jpeg", .8);
+    return image.length <= 60_000 ? image : canvas.toDataURL("image/jpeg", .55);
+  } finally {
+    picture.close();
+  }
+}
+
+function profileEditor(profile: Profile): HTMLElement {
+  const bio = h("textarea", {rows: 3, maxlength: 400}, profile.bio);
+  const year = h("input", {type: "number", min: 1900, max: 2200, step: 1, inputmode: "numeric", value: profile.class_year});
+  const major = h("input", {type: "text", maxlength: 80, value: profile.major});
+  const fileInput = h("input", {type: "file", accept: "image/*"});
+  const note = h("p", {class: "hint", role: "status"});
+  const preview = h("div", {class: "avatar-preview"});
+  const save = h("button", {type: "submit", class: "primary"}, "Save profile");
+  let pendingPhoto: string | null | undefined;
+  const remove = h("button", {type: "button", onclick: () => {
+    pendingPhoto = null;
+    fileInput.value = "";
+    refreshPhoto();
+    note.textContent = "Save your profile to remove the photo.";
+  }}, "Remove photo");
+  function refreshPhoto() {
+    const src = pendingPhoto === undefined ? (profile.has_avatar ? avatarUrl(profile.id) : "") : pendingPhoto ?? "";
+    preview.replaceChildren(avatar(profile.name, src));
+    remove.hidden = !src;
+  }
+  refreshPhoto();
+  fileInput.addEventListener("change", async () => {
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    save.disabled = remove.disabled = fileInput.disabled = true;
+    note.textContent = "Preparing photo…";
+    try {
+      const image = await resizeProfilePhoto(file);
+      if (!image.startsWith("data:image/jpeg;base64,") || image.length - image.indexOf(",") - 1 > 60_000) {
+        throw new Error("Choose a smaller profile photo.");
+      }
+      pendingPhoto = image;
+      refreshPhoto();
+      note.textContent = "Photo ready to save.";
+    } catch (e) {
+      fileInput.value = "";
+      note.textContent = messageOf(e);
+    } finally {
+      save.disabled = remove.disabled = fileInput.disabled = false;
+    }
+  });
+  const fields = h("fieldset", {class: "profile-fields"},
+    h("div", {class: "profile-photo"}, preview, field("Profile photo", fileInput), remove),
+    field("Bio", bio), field("Class year", year), field("Major", major), save);
+  return h("form", {class: "card", onsubmit: async e => {
+    e.preventDefault();
+    if (fields.disabled || save.disabled) return;
+    fields.disabled = true;
+    try {
+      const saved = await api<{profile: Profile}>("/profile", {
+        bio: bio.value, class_year: year.value === "" ? null : year.valueAsNumber, major: major.value,
+        avatar: pendingPhoto?.split(",")[1] ?? pendingPhoto,
+      });
+      if (pendingPhoto !== undefined) avatarVersion++;
+      profile = saved.profile;
+      pendingPhoto = undefined;
+      fileInput.value = "";
+      if (user?.id === profile.id) {
+        accountHasAvatar = profile.has_avatar;
+        renderBar();
+      }
+      refreshPhoto();
+      note.textContent = "Profile saved.";
+    } catch (error) { note.textContent = messageOf(error); }
+    finally { fields.disabled = false; }
+  }},
+  h("div", {class: "head"}, h("h2", null, "Profile"), h("a", {class: "profile-link", href: "#/u/" + profile.id}, "View profile")),
+  h("p", {class: "hint"}, "People can see these details on your profile when anonymous mode is off."),
+  fields, note);
+}
+
+async function profileView(id: string): Promise<HTMLElement> {
+  const path = "/profiles/" + id;
+  let page = await api<ProfilePage>(path);
+  const {profile} = page;
+  const ownProfile = profile.id === user?.id;
+  const connections = h("div", {class: "profile-connections"});
+  const status = h("p", {class: "hint", role: "status"});
+  const button = h("button", {type: "button", onclick: async () => {
+    button.disabled = true;
+    try {
+      page = await api<ProfilePage>(path + "/follow", {following: !page.is_following});
+      drawConnections();
+      status.textContent = page.is_following ? "Following " + profile.name + "." : "Unfollowed " + profile.name + ".";
+    } catch (e) { status.textContent = messageOf(e); }
+    finally { button.disabled = false; }
+  }});
+  function drawConnections() {
+    button.textContent = page.is_following ? "Unfollow" : "Follow";
+    connections.replaceChildren(...([
+      [page.followers.length + (page.followers.length === 1 ? " follower" : " followers"), page.followers],
+      [page.following.length + " following", page.following],
+    ] as const).map(([label, people]) => h("details", {class: "disclosure"}, h("summary", null, label), people.length
+      ? h("ul", null, people.map(person => h("li", null, personLink(person))))
+      : h("p", {class: "meta"}, "No people to show."))));
+  }
+  drawConnections();
+  const {starting, score} = page.reputation;
+  const heartState = score <= 0 ? "empty" : score <= starting / 2 ? "broken" : "full";
+  const heart = {empty: "🖤", broken: "💔", full: "❤️"}[heartState];
+  const explanation = h("p", {id: "reputation-explanation", class: "meta reputation-explanation", hidden: true},
+    `Everyone starts at ${starting} points. On settled public markets, traders’ accurate votes add a point and inaccurate votes subtract one.`);
+  const help = h("button", {type: "button", class: "reputation-help", "aria-label": "How reputation is calculated",
+    "aria-expanded": "false", "aria-controls": explanation.id, onclick: () => {
+      explanation.hidden = !explanation.hidden;
+      help.setAttribute("aria-expanded", String(!explanation.hidden));
+    }}, h("span", {"aria-hidden": "true"}, "?"));
+  return h("article", {class: "profile-layout"},
+    h("div", {class: "profile-main"},
+      h("div", {class: "profile-heading"}, avatar(profile.name, profile.has_avatar ? avatarUrl(profile.id) : ""),
+        h("div", null, h("h1", null, profile.name),
+          (profile.class_year || profile.major) && h("p", {class: "meta"},
+            [profile.major, profile.class_year && "Class of " + profile.class_year].filter(Boolean).join(", ")))),
+      ownProfile ? h("a", {class: "btn", href: "#/settings"}, "Edit profile") :
+        user ? button : h("a", {class: "btn", href: signInHref()}, signInText() + " to follow"),
+      status,
+      profile.bio && h("section", {class: "profile-section"}, h("h2", null, "Bio"), h("p", {class: "desc"}, profile.bio)),
+      h("section", {class: "profile-section"}, h("h2", null, "Connections"), connections)),
+    h("aside", {class: "profile-sidebar", "aria-label": "Settlement reputation"},
+      h("section", {class: "card reputation-panel"}, h("h2", null, "Settlement reputation"),
+        h("div", {class: "reputation-score"}, h("div", {class: "reputation-value"},
+          h("span", null, h("strong", null, score.toLocaleString()), h("span", {class: "meta"}, " points")), help),
+          h("button", {type: "button", class: "reputation-heart", "data-heart": heartState, "aria-label": "Shake reputation heart",
+            onclick: e => {
+              if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+              (e.currentTarget as HTMLElement).classList.add("shaking");
+            },
+            onanimationend: e => (e.currentTarget as HTMLElement).classList.remove("shaking")}, h("span", {"aria-hidden": "true"}, heart))), explanation),
+      ownProfile && reputationReport(page.reportable_markets)));
+}
+
+async function settingsView(): Promise<HTMLElement> {
   if (!user) { location.replace(signInHref()); return h("div"); }
+  const {profile} = await api<{profile: Profile}>("/profiles/" + user.id);
   function preference(key: "notify" | "anonymous_mode", title: string, label: string, description: string) {
     const box = h("input", {type: "checkbox", checked: user?.[key]});
     const note = h("div", {class: "hint", role: "status"});
@@ -678,17 +1187,41 @@ function settingsView(): HTMLElement {
       h("p", {class: "hint"}, description), note);
   }
   return h("div", {class: "wide stack"},
-    h("div", null, h("h1", null, "Settings"), h("p", {class: "sub"}, user.name + " · " + myEmail)),
+    h("div", null, h("h1", null, "Settings"), h("p", {class: "sub"}, user.name + (myEmail ? " (" + myEmail + ")" : ""))),
+    profileEditor(profile),
+    h("a", {href: "#/portfolio", class: "btn"}, "Manage pending orders in Portfolio"),
     preference("notify", "Email", "Email me about new markets and results",
       "Get updates for campus markets, your groups and markets you hold shares in."),
     preference("anonymous_mode", "Privacy", "Default to anonymous trading",
-      "New trades default to anonymous and your account is hidden from leaderboards. Each trade can override this. Earlier trades keep their original visibility. Cauldet retains ownership for accounting and authorized administration."));
+      "New trades default to anonymous. Your profile, follows, activity in People, and leaderboard entry are hidden. Each trade can override its attribution on the market page. Cauldet retains ownership for accounting and authorized administration."));
 }
 
 // ---- admin ----
 async function adminView(): Promise<HTMLElement> {
   if (!user || !user.is_admin) { location.replace("#/"); return h("div"); }
-  const {users, mail_ready} = await api<{users: Person[]; mail_ready: boolean}>("/admin/users");
+  const [{users, mail_ready}, {reports}] = await Promise.all([
+    api<{users: Person[]; mail_ready: boolean}>("/admin/users"),
+    api<{reports: {id: number; question: string; name: string; reason: string; created: number; negative_votes: number}[]}>("/admin/reputation-reports"),
+  ]);
+  const reportStatus = h("p", {class: "hint", role: "status"});
+  const reportList = h("div", {class: "stack"});
+  function drawReports() {
+    reportList.replaceChildren(...(reports.length ? reports.map(report => {
+      const button = h("button", {type: "button", onclick: async () => {
+        button.disabled = true;
+        try {
+          await api(`/admin/reputation-reports/${report.id}/review`, {});
+          reports.splice(reports.indexOf(report), 1);
+          drawReports();
+          reportStatus.textContent = "Report marked reviewed.";
+        } catch (e) { reportStatus.textContent = messageOf(e); button.disabled = false; }
+      }}, "Mark reviewed");
+      return h("article", null, h("a", {class: "profile-link", href: "#/m/" + report.id}, report.question),
+        h("p", {class: "meta"}, `${report.name}, ${when(report.created)}, ${report.negative_votes} inaccurate ${report.negative_votes === 1 ? "vote" : "votes"}`),
+        h("p", {class: "desc"}, report.reason), button);
+    }) : [h("p", {class: "meta"}, "No reports awaiting review.")]));
+  }
+  drawReports();
   const mailNote = h("span", {class: "meta"}, mail_ready ? "Email is set up." : "Email isn't set up yet, so nothing is being sent.");
   const test: HTMLButtonElement = h("button", {onclick: async () => {
     test.disabled = true; mailNote.textContent = "Sending…";
@@ -702,9 +1235,10 @@ async function adminView(): Promise<HTMLElement> {
   }}, "Copy all emails");
   return h("div", null,
     h("div", {class: "head"},
-      h("div", null, h("h1", null, "People"),
+      h("div", null, h("h1", null, "Account administration"),
         h("p", {class: "sub", style: "margin:0"}, users.length + " account" + (users.length === 1 ? "" : "s") + ". Only you can see this page.")),
       copy),
+    h("section", {class: "card"}, h("h2", null, "Reputation reports"), reportList, reportStatus),
     h("div", {style: "display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:16px 0 20px"}, test, mailNote),
     h("div", {class: "card", style: "overflow-x:auto"}, h("table", null,
       h("tr", null, h("th", null, "Name"), h("th", null, "Email"), h("th", null, "Emails"), h("th", null, "Joined"), h("th", null, "Last trade"),
@@ -726,8 +1260,8 @@ async function groupsView(): Promise<HTMLElement> {
     h("div", {class: "q"}, g.name),
     h("div", {class: "row"}, g.is_member && h("span", {class: "tag yes"}, "Member"), h("span", {class: "tag"}, GROUP_MODES[g.mode])),
     h("div", {class: "meta", style: "grid-area:m"}, g.description),
-    h("div", {class: "meta"}, g.members + " member" + (g.members === 1 ? "" : "s") + " · " +
-      g.markets + " market" + (g.markets === 1 ? "" : "s") + " · run by " + g.owner));
+    h("div", {class: "meta"}, g.members + " member" + (g.members === 1 ? "" : "s") + ", " +
+      g.markets + " market" + (g.markets === 1 ? "" : "s") + ", run by " + g.owner));
   return h("div", null,
     h("div", {class: "head"},
       h("div", null, h("h1", null, "Groups"),
@@ -809,8 +1343,8 @@ async function groupView(id: string): Promise<HTMLElement> {
   return h("div", null,
     h("div", {class: "head"},
       h("div", null, h("h1", null, g.name),
-        h("p", {class: "sub"}, GROUP_MODES[g.mode] + " · " + g.members + (g.members === 1 ? " member" : " members")
-          + (g.is_member ? " · Member" : ""))),
+        h("p", {class: "sub"}, GROUP_MODES[g.mode] + ", " + g.members + (g.members === 1 ? " member" : " members")
+          + (g.is_member ? ". You’re a member." : ""))),
       g.is_member ? h("a", {href: "#/new/" + g.id, class: "btn primary"}, "New market")
         : user ? h("button", {class: "primary", onclick: () => act("join")}, "Join group")
         : h("a", {href: signInHref(), class: "btn primary"}, signInText() + " to join")),
@@ -868,15 +1402,17 @@ async function render(): Promise<void> {
   document.title = "Cauldet"; // a market page sets its own title once loaded
   let view: HTMLElement;
   try {
-    const m = route.match(/^\/(m|g|new)\/(\d+)$/), inv = route.match(/^\/i\/(t[a-f0-9]{48}|[a-z]{16})$/);
+    const m = route.match(/^\/(m|g|new|u)\/(\d+)$/), inv = route.match(/^\/i\/(t[a-f0-9]{48}|[a-z]{16})$/);
     const [, kind, id = ""] = m ?? [];
     if (kind === "m") view = await marketView(id);
     else if (kind === "g") view = await groupView(id);
+    else if (kind === "u") view = await profileView(id);
     else if (kind) view = await newMarketView(id);
     else if (inv) view = await inviteView(inv[1] ?? "");
     else if (route === "/groups") view = await groupsView();
+    else if (route === "/people" || route === "/people/following") view = await peopleView(route === "/people/following");
     else if (route === "/admin") view = await adminView();
-    else if (route === "/settings") view = settingsView();
+    else if (route === "/settings") view = await settingsView();
     else if (route === "/groups/new") view = newGroupView();
     else if (route === "/join") view = joinView();
     else if (route === "/new") view = await newMarketView();
@@ -901,6 +1437,9 @@ window.addEventListener("hashchange", () => {
   void render().then(() => { byId("app").focus({preventScroll: true}); window.scrollTo(0, 0); });
 });
 (async () => {
-  try { const r = await api<{user: User | null; email: string | null}>("/me"); user = r.user; myEmail = r.email; } catch (e) {}
+  try {
+    const r = await api<{user: User | null; email: string | null; has_avatar: boolean}>("/me");
+    user = r.user; myEmail = r.email; accountHasAvatar = r.has_avatar;
+  } catch (e) {}
   render();
 })();

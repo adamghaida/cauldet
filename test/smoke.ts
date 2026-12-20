@@ -172,7 +172,7 @@ async function run(): Promise<void> {
   check("large multi outcome buy protects the least probable outcomes", r.status === 200
     && near(r.data.prices[3], .97) && near(Math.min(...r.data.prices), .01) && r.data.unspent > 0, r);
 
-  // --- CSV exports are snapshots of the empty public LMSR book, even after trades
+  // --- CSV exports retain their headers when the book is empty
   for (const path of ["/markets/1", multi]) {
     const csv = await fetch(BASE + `/api${path}/orderbook.csv`, {headers: {"X-Dev-Email": "anon"}});
     check("empty book export has fixed headers and no trade or market text", csv.ok
@@ -294,6 +294,224 @@ async function run(): Promise<void> {
   r = await call("analyst", "/portfolio");
   check("void payout appears in portfolio history", r.data.transactions.some((t: {event: string; credits: number}) =>
     t.event === "Void settlement" && near(t.credits, heldVoid.data.shares / 3)), r);
+  // --- limit orders reserve assets and fill only when the complete AMM quote fits
+  await call("limit-buyer", "/join", {name: "Limit buyer"});
+  const orderMarket = await call("ada", "/markets", {question: "Will limits fill?", description: "", closes_at: closes});
+  const orderPath = "/markets/" + orderMarket.data.id;
+  r = await call("limit-buyer", orderPath + "/limit-orders", {action: "buy", side: "yes", quantity: 40, limit_price: .4, anonymous: true});
+  const buyOrder = r.data.id;
+  check("out-of-price buy waits and reserves credits", r.status === 200 && r.data.status === "pending" && near(r.data.balance, 984), r);
+  r = await call("limit-buyer", "/portfolio");
+  check("pending order visible to owner without reducing portfolio value", r.status === 200
+    && r.data.pending_orders[0]?.id === buyOrder && near(r.data.reserved, 16) && near(r.data.value, 1000), r);
+  r = await call("ada", `/limit-orders/${buyOrder}/cancel`, {});
+  check("another account cannot cancel limit order", r.status === 404, r);
+  r = await call("limit-buyer", orderPath + "/trade", {action: "buy", side: "no", amount: 990});
+  check("market buy cannot spend reserved credits", r.status === 400, r);
+  await call("cy", orderPath + "/trade", {action: "buy", side: "no", amount: 55});
+  r = await call("limit-buyer", "/portfolio");
+  check("limit buy fills after a price change and consumes actual cost", r.data.pending_orders.length === 0
+    && near(r.data.reserved, 0) && r.data.balance >= 984 && near(r.data.positions[0]?.shares, 40), r);
+  r = await call(null, orderPath);
+  check("automatic limit fill honors anonymity and the price limit", r.data.trades[0]?.name === null
+    && r.data.trades[0]?.credits / 40 <= .4 && r.data.trades[0]?.shares === 40, r);
+  r = await call("limit-buyer", orderPath + "/limit-orders", {action: "sell", side: "yes", quantity: 30, limit_price: .5});
+  const sellOrder = r.data.id;
+  check("pending sell reserves shares", r.status === 200 && r.data.status === "pending", r);
+  r = await call("limit-buyer", orderPath + "/trade", {action: "sell", side: "yes", amount: 15});
+  check("market sell cannot spend reserved shares", r.status === 400, r);
+  r = await call("limit-buyer", `/limit-orders/${sellOrder}/cancel`, {});
+  check("owner can cancel pending order", r.status === 200, r);
+  r = await call("limit-buyer", orderPath + "/trade", {action: "sell", side: "yes", amount: 15});
+  check("cancelling frees reserved shares", r.status === 200 && near(r.data.shares, -15), r);
+  r = await call("limit-buyer", orderPath + "/limit-orders", {action: "buy", side: "yes", quantity: 50, limit_price: .01});
+  check("second limit buy waits before resolution", r.status === 200 && r.data.status === "pending", r);
+  await call("ada", orderPath + "/resolve", {outcome: "no"});
+  r = await call("limit-buyer", "/portfolio");
+  check("settlement releases pending order reservations", r.data.pending_orders.length === 0 && near(r.data.reserved, 0), r);
+
+  // --- depth, price-time priority, and partial fills on a multi-outcome book
+  const makers = ["maker-a", "maker-b", "maker-c"];
+  for (const who of makers) await call(who, "/join", {name: who});
+  const bookMarket = await call("ada", "/markets", {question: '=Final, "preview"', description: "Official results.",
+    closes_at: closes, type: "multi", outcomes: ["=Alpha", "Beta", "Gamma"]});
+  const bookPath = "/markets/" + bookMarket.data.id;
+  for (const who of makers) await call(who, bookPath + "/trade", {action: "buy", side: "o1", amount: 20});
+  const place = (who: string, action: string, quantity: number, limit_price: number, anonymous = false) =>
+    call(who, bookPath + "/limit-orders", {action, side: "o1", quantity, limit_price, anonymous});
+  const expensive = await place("maker-a", "sell", 10, .75);
+  const first = await place("maker-b", "sell", 10, .7, true);
+  const second = await place("maker-c", "sell", 10, .7);
+  check("offers outside the market maker quote rest", [expensive, first, second].every(o => o.data.status === "pending"));
+  await call("limit-buyer", bookPath + "/limit-orders", {side: "o2", action: "buy", quantity: 3, limit_price: .01});
+  const beforeBook = (await call(null, bookPath)).data;
+  check("public depth aggregates by outcome, side and price", JSON.stringify(beforeBook.order_book) === JSON.stringify([
+    {side: "o1", action: "sell", price: .7, quantity: 20}, {side: "o1", action: "sell", price: .75, quantity: 10},
+    {side: "o2", action: "buy", price: .01, quantity: 3},
+  ]), beforeBook.order_book);
+  const fullBook = await fetch(BASE + `/api${bookPath}/orderbook.csv`, {headers: {"X-Dev-Email": "anon"}});
+  const bookCsv = await fullBook.text();
+  check("CSV includes all outcomes and escapes spreadsheet formulas in labels", fullBook.ok
+    && bookCsv.includes(`,"'=Final, ""preview""","'=Alpha",sell,0.7,20,`)
+    && bookCsv.includes(',"Beta",buy,0.01,3,')
+    && !bookCsv.includes("maker-"), bookCsv);
+
+  const buyerBalance = (await call("limit-buyer", "/me")).data.user.balance;
+  const matched = await place("limit-buyer", "buy", 15, .72);
+  check("higher price skips the more expensive maker and buys at the resting price", matched.data.status === "filled"
+    && near(matched.data.filled_quantity, 15) && near(matched.data.balance, buyerBalance - 10.5), matched);
+  const afterBook = (await call(null, bookPath)).data;
+  check("same-price priority fills the earlier order and leaves five shares on the next", afterBook.order_book[0]?.quantity === 5
+    && afterBook.trades[0]?.name === "maker-c" && afterBook.trades[0]?.shares === -5
+    && afterBook.trades[2]?.name === null && afterBook.trades[2]?.shares === -10, afterBook.trades.slice(0, 4));
+  check("peer trade counts volume once and preserves market maker history", near(afterBook.market.volume - beforeBook.market.volume, 10.5)
+    && near(afterBook.market.outcomes[0].price, beforeBook.market.outcomes[0].price)
+    && afterBook.history.length === beforeBook.history.length);
+  const sellerPortfolio = await call("maker-c", "/portfolio");
+  check("portfolio shows only the unfilled shares", sellerPortfolio.data.pending_orders[0]?.id === second.data.id
+    && sellerPortfolio.data.pending_orders[0]?.quantity === 5, sellerPortfolio.data.pending_orders);
+  await call("maker-c", `/limit-orders/${second.data.id}/cancel`, {});
+  check("partial order cancellation removes the remaining level", (await call(null, bookPath)).data.order_book[0]?.price === .75);
+
+  // --- concurrent crossing buys cannot fill the same shares twice
+  const crossingMarket = await call("ada", "/markets", {question: "Do crossing orders fill once?", description: "", closes_at: closes});
+  const crossingPath = "/markets/" + crossingMarket.data.id;
+  const crossingQuote = await call("maker-a", crossingPath + "/trade", {action: "buy", side: "yes", amount: 20});
+  const atQuote = (who: string, action: string, quantity: number) => call(who, crossingPath + "/limit-orders",
+    {action, side: "yes", quantity, limit_price: crossingQuote.data.p_yes});
+  await atQuote("maker-a", "sell", 7);
+  await atQuote("maker-a", "buy", 6);
+  const sameOwner = await call(null, crossingPath);
+  check("orders from the same account do not cross", sameOwner.data.trades.length === 1 && sameOwner.data.order_book.length === 2);
+  const racing = await Promise.all([atQuote("maker-b", "buy", 6), atQuote("maker-c", "buy", 6)]);
+  const racedBook = await call(null, crossingPath);
+  check("concurrent buyers split only the seven shares available", racing.every(trade => trade.status === 200)
+    && racedBook.data.trades.filter((trade: {shares: number}) => trade.shares < 0)
+      .reduce((sold: number, trade: {shares: number}) => sold - trade.shares, 0) === 7
+    && racedBook.data.order_book[0]?.quantity === 11, {racing, book: racedBook.data.order_book});
+
+  // --- profile details and photo are optional and follow account privacy
+  const adaId = (await call("ada", "/me")).data.user.id;
+  const profilePath = `/profiles/${adaId}`;
+  r = await call(null, profilePath);
+  check("existing account has an empty optional profile", r.status === 200 && r.data.profile.bio === ""
+    && r.data.profile.class_year === null && r.data.profile.major === "" && r.data.profile.has_avatar === false, r);
+  check("visitor cannot write a profile", (await call(null, "/profile", {bio: "Test"})).status === 401);
+  check("write rejects an invalid class year", (await call("ada", "/profile", {class_year: 2027.5})).status === 400);
+  check("write rejects a file with the wrong format", (await call("ada", "/profile", {avatar: "PHN2Zy8+"})).status === 400);
+  const avatar = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAABAAEDAREAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAAB//EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAVAQEBAAAAAAAAAAAAAAAAAAAFB//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AC8eub//2Q==";
+  r = await call("ada", "/profile", {bio: "Campus forecaster", class_year: 2027, major: "Computer Science", avatar});
+  check("owner saves profile details and a photo", r.status === 200 && r.data.profile.has_avatar === true, r);
+  r = await call(null, profilePath);
+  check("public profile shows optional details without email", r.data.profile.bio === "Campus forecaster"
+    && r.data.profile.class_year === 2027 && r.data.profile.major === "Computer Science" && !("email" in r.data.profile), r);
+  const publicPhoto = await fetch(BASE + `/api${profilePath}/avatar`, {headers: {"X-Dev-Email": "anon"}});
+  check("profile photo is served as JPEG with the stored bytes", publicPhoto.ok && publicPhoto.headers.get("Content-Type") === "image/jpeg"
+    && Buffer.from(await publicPhoto.arrayBuffer()).toString("base64") === avatar);
+  await call("ada", "/settings", {anonymous_mode: true});
+  check("anonymous profile is inaccessible to others", (await call("bob", profilePath)).status === 404);
+  check("anonymous avatar URL is inaccessible to others", (await call(null, profilePath + "/avatar")).status === 404);
+  check("anonymous owner still has their profile and photo", (await call("ada", profilePath)).data.profile.has_avatar === true
+    && (await call("ada", profilePath + "/avatar")).status === 200);
+  await call("ada", "/profile", {bio: "", class_year: null, major: "", avatar: null});
+  r = await call("ada", profilePath);
+  check("owner can clear every optional field", r.data.profile.has_avatar === false && r.data.profile.bio === ""
+    && r.data.profile.class_year === null && r.data.profile.major === "" && (await call("ada", profilePath + "/avatar")).status === 404, r);
+
+  // --- follows and attributed activity respect profile and market visibility
+  const makerA = (await call("maker-a", "/me")).data.user.id;
+  const makerB = (await call("maker-b", "/me")).data.user.id;
+  const socialPath = `/profiles/${makerA}`;
+  check("visitors cannot follow people", (await call(null, socialPath + "/follow", {following: true})).status === 401);
+  check("accounts cannot follow themselves", (await call("maker-a", socialPath + "/follow", {following: true})).status === 400);
+  await call("maker-b", socialPath + "/follow", {following: true});
+  r = await call("maker-b", socialPath + "/follow", {following: true});
+  check("following is idempotent and appears on both profiles", r.data.is_following === true && r.data.followers.length === 1
+    && r.data.followers[0].id === makerB && (await call(null, `/profiles/${makerB}`)).data.following[0]?.id === makerA, r);
+  const socialMarket = await call("maker-a", "/markets", {question: "A public market in People?", description: "", closes_at: closes});
+  const socialTradePath = `/markets/${socialMarket.data.id}/trade`;
+  await call("maker-a", socialTradePath, {side: "yes", action: "buy", amount: 3});
+  await call("maker-a", socialTradePath, {side: "yes", action: "buy", amount: 5, anonymous: true});
+  r = await call("maker-b", "/people/following");
+  const socialEvents = r.data.activity.filter((event: {market_id: number}) => event.market_id === socialMarket.data.id);
+  check("following feed shows attributed trades and markets from followed people", r.status === 200
+    && socialEvents.length === 2 && socialEvents[0]?.kind === "trade" && socialEvents[0]?.outcome === "Yes"
+    && socialEvents[1]?.kind === "market" && r.data.activity.every((event: {person: {id: number}}) => event.person.id === makerA), r);
+  check("following feed requires an account", (await call(null, "/people/following")).status === 401);
+  const protectedActivity = await call("bob", "/markets", {question: "Protected activity?", description: "", closes_at: closes, group_id: gid});
+  check("People applies private-group visibility", protectedActivity.status === 200
+    && (await call("bob", "/people/recent")).data.activity.some((event: {market_id: number}) => event.market_id === protectedActivity.data.id)
+    && !(await call(null, "/people/recent")).data.activity.some((event: {market_id: number}) => event.market_id === protectedActivity.data.id));
+  await call("maker-b", "/settings", {anonymous_mode: true});
+  check("anonymous follower is hidden from other viewers", (await call(null, socialPath)).data.followers.length === 0
+    && (await call("maker-b", socialPath)).data.is_following === true);
+  await call("maker-b", "/settings", {anonymous_mode: false});
+  await call("maker-a", "/settings", {anonymous_mode: true});
+  check("private profiles and their activity do not appear elsewhere",
+    (await call("maker-c", socialPath + "/follow", {following: true})).status === 404
+    && (await call("maker-b", "/people/following")).data.activity.length === 0
+    && (await call(null, `/profiles/${makerB}`)).data.following.length === 0);
+  await call("maker-a", "/settings", {anonymous_mode: false});
+  r = await call("maker-b", socialPath + "/follow", {following: false});
+  check("unfollowing removes the connection and filters the feed", r.data.is_following === false
+    && r.data.followers.length === 0 && (await call("maker-b", "/people/following")).data.activity.length === 0);
+
+  // --- reputation ballots and private reports
+  const ratedPath = `/markets/${socialMarket.data.id}`;
+  const votePath = ratedPath + "/reputation-vote";
+  check("unrated profiles start with 10 reputation points", (await call(null, socialPath)).data.reputation?.score === 10);
+  await call("maker-b", ratedPath + "/trade", {action: "buy", side: "yes", amount: 2});
+  await call("maker-c", ratedPath + "/trade", {action: "buy", side: "no", amount: 2});
+  check("open markets cannot be rated", (await call("maker-b", votePath, {truthful: true})).status === 409);
+  await call("ada", ratedPath + "/resolve", {outcome: "yes"});
+  check("only traders other than the creator can vote", (await call("maker-a", votePath, {truthful: true})).status === 409
+    && (await call("limit-buyer", votePath, {truthful: true})).status === 409 && (await call(null, votePath, {truthful: true})).status === 401);
+  check("settled market offers voting only to eligible traders", (await call("maker-b", ratedPath)).data.reputation_vote?.truthful === null
+    && (await call(null, ratedPath)).data.reputation_vote === null);
+  const racingVotes = await Promise.all([call("maker-b", votePath, {truthful: true}), call("maker-b", votePath, {truthful: true})]);
+  check("concurrent votes count once", racingVotes.filter(v => v.status === 200).length === 1, racingVotes);
+  check("an accurate vote adds one reputation point", (await call(null, socialPath)).data.reputation?.score === 11);
+  await call("maker-c", votePath, {truthful: false});
+  const scored = await call(null, socialPath);
+  check("public profiles show aggregated votes without report access", scored.data.reputation?.positive === 1
+    && scored.data.reputation?.total === 2 && scored.data.reputation?.score === 10 && scored.data.reportable_markets.length === 0, scored);
+  const reportPath = ratedPath + "/reputation-report";
+  const reportBody = {reason: "Several inaccurate votes appeared together."};
+  check("only the creator may report and only once per market", (await call("maker-b", reportPath, reportBody)).status === 409
+    && (await call("maker-a", reportPath, reportBody)).status === 200 && (await call("maker-a", reportPath, reportBody)).status === 409);
+  const reportQueue = "/admin/reputation-reports";
+  const reports = await call("ada", reportQueue);
+  check("report goes to the private admin queue", reports.data.reports[0]?.reason === reportBody.reason
+    && reports.data.reports[0]?.negative_votes === 1 && (await call("maker-b", reportQueue)).status === 403);
+  check("only admin may mark a report reviewed", (await call("maker-b", `${reportQueue}/${socialMarket.data.id}/review`, {})).status === 403
+    && (await call("ada", `${reportQueue}/${socialMarket.data.id}/review`, {})).status === 200
+    && (await call("ada", reportQueue)).data.reports.length === 0
+    && !!(await call("maker-a", socialPath)).data.reportable_markets[0]?.reviewed
+    && (await call(null, socialPath)).data.reputation?.total === 2);
+
+  // --- chat rooms and membership checks
+  const general = "/chat/general", groupChat = `/chat/${gid}`, publicChat = publicGroup.replace("/groups/", "/chat/");
+  check("general chat requires an account to read and write", (await call(null, general)).status === 401
+    && (await call(null, general, {message: "Hello"})).status === 401);
+  check("chat rejects blank messages", (await call("bob", general, {message: "   "})).status === 400);
+  const generalMessage = await call("bob", general, {message: "<b>Hello everyone</b>"});
+  const publicMessages = await call("cy", general);
+  check("signed-in accounts can read general chat with literal text and no identity details", generalMessage.status === 200
+    && publicMessages.data.messages[0]?.message === "<b>Hello everyone</b>" && publicMessages.data.messages[0]?.name === "Bob"
+    && !("user_id" in publicMessages.data.messages[0]), publicMessages);
+  await call("ada", general, {message: "A message from anonymous mode"});
+  check("anonymous chat authors are hidden", (await call("bob", general)).data.messages.at(-1)?.name === null);
+  const groupMessage = await call("bob", groupChat, {message: "Members only"});
+  const memberMessages = await call("cy", groupChat);
+  check("group chat persists only in its own room", groupMessage.status === 200 && memberMessages.data.messages[0]?.message === "Members only"
+    && (await call("cy", general)).data.messages.every((m: {id: number}) => m.id !== groupMessage.data.id), memberMessages);
+  check("nonmembers cannot read or post in public or private group rooms", (await call("maker-b", groupChat)).status === 404
+    && (await call("maker-b", groupChat, {message: "Hello"})).status === 404
+    && (await call("maker-b", publicChat)).status === 404 && (await call("maker-b", publicChat, {message: "Hello"})).status === 404);
+  await call("cy", `/groups/${gid}/leave`, {});
+  check("leaving a group removes both chat permissions", (await call("cy", groupChat)).status === 404
+    && (await call("cy", groupChat, {message: "Hello"})).status === 404);
+
   // --- pages
   let page = await fetch(BASE + "/m/1").then(x => x.text());
   check("market page carries its own preview title", page.includes('property="og:title" content="Rain tomorrow?"'), page.slice(0, 600));

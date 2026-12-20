@@ -8,6 +8,7 @@ import {cardPng, type Card} from "./card.ts";
 import {binaryOutcomes, MAX_OUTCOMES, prices, sharesForCredits, tradeCost, tradeLimits, type Outcome} from "../shared/lmsr.ts";
 
 const START_BALANCE = 1000;   // credits every new account gets
+const START_REPUTATION = 10;
 const LIQUIDITY = 100;        // LMSR "b": higher = prices move less per credit
 
 class ApiError extends Error {
@@ -205,14 +206,41 @@ function marketJson(m: MarketRow) {
 const MARKET_SELECT = `
 SELECT m.*, u.name AS creator,
        g.name AS group_name, g.is_private AS group_private, g.owner_id AS group_owner,
-       COALESCE((SELECT SUM(ABS(credits)) FROM trades t WHERE t.market_id = m.id), 0) AS volume,
+       COALESCE((SELECT SUM(ABS(credits)) FROM trades t WHERE t.market_id = m.id AND (t.peer = 0 OR t.shares > 0)), 0) AS volume,
        (SELECT COUNT(DISTINCT user_id) FROM trades t WHERE t.market_id = m.id) AS traders
 FROM markets m JOIN users u ON u.id = m.creator_id LEFT JOIN groups g ON g.id = m.group_id`;
 
 // True for markets this person may see: campus-wide ones, ones in public groups,
 // and ones in private groups they belong to. Takes one bound value, the user id.
-const VISIBLE = `(m.group_id IS NULL OR g.is_private = 0 OR EXISTS
-  (SELECT 1 FROM group_members gm WHERE gm.group_id = m.group_id AND gm.user_id = ?))`;
+const visibleTo = (user: "?" | "o.user_id") => `(m.group_id IS NULL OR g.is_private = 0 OR EXISTS
+  (SELECT 1 FROM group_members gm WHERE gm.group_id = m.group_id AND gm.user_id = ${user}))`;
+const VISIBLE = visibleTo("?");
+const PUBLIC_SETTLEMENT = `m.status <> 'open' AND (m.group_id IS NULL OR g.is_private = 0)`;
+const CAN_RATE = `${PUBLIC_SETTLEMENT} AND ?2 <> m.creator_id AND EXISTS
+  (SELECT 1 FROM trades WHERE user_id = ?2 AND market_id = m.id)`;
+
+const ACTIVE_ORDER = `o.status = 'pending' AND m.status = 'open' AND m.closes_at > unixepoch('subsec')`;
+const ORDER_VISIBLE = visibleTo("o.user_id");
+const ORDER_REMAINING = "(o.quantity - o.filled_quantity)";
+const RESERVED_CREDITS = `(SELECT COALESCE(SUM(${ORDER_REMAINING} * o.limit_price), 0)
+  FROM limit_orders o JOIN markets m ON m.id = o.market_id
+  WHERE o.user_id = users.id AND o.action = 'buy' AND ${ACTIVE_ORDER})`;
+
+function availableBalance(db: D1Database, uid: number) {
+  return db.prepare(`SELECT MAX(0, balance - ${RESERVED_CREDITS}) AS balance FROM users WHERE id = ?`)
+    .bind(uid).first<number>("balance");
+}
+
+function creditGuard(db: D1Database, uid: number, credits: number) {
+  return db.prepare(`INSERT INTO guard (ok) SELECT NULL FROM users
+    WHERE id = ? AND balance - ${RESERVED_CREDITS} + 1e-9 < ?`).bind(uid, credits);
+}
+
+function reservedSells(db: D1Database, uid: number, mid: number) {
+  return db.prepare(`SELECT o.side, SUM(${ORDER_REMAINING}) AS shares FROM limit_orders o
+    JOIN markets m ON m.id = o.market_id WHERE o.user_id = ? AND o.market_id = ?
+    AND o.action = 'sell' AND ${ACTIVE_ORDER} GROUP BY o.side`).bind(uid, mid);
+}
 
 const uidOf = (ctx: Ctx): number => ctx.user ? ctx.user.id : -1;
 
@@ -241,11 +269,11 @@ function numberField(data: Body, key: string, label: string): number {
 }
 
 // Fails the surrounding batch unless the market is still open at the version we read.
-const guard = (db: D1Database, id: number, version: number, uid: number, deadline: number | null = null): D1PreparedStatement =>
+const guard = (db: D1Database, id: number, version: number, uid: number, trading = false): D1PreparedStatement =>
   db.prepare(`INSERT INTO guard (ok) SELECT NULL WHERE NOT EXISTS
     (SELECT 1 FROM markets m LEFT JOIN groups g ON g.id = m.group_id
-     WHERE m.id = ? AND m.version = ? AND m.status = 'open' AND (? IS NULL OR m.closes_at > ?) AND ${VISIBLE})`)
-    .bind(id, version, deadline, deadline, uid);
+     WHERE m.id = ? AND m.version = ? AND m.status = 'open' AND (NOT ? OR m.closes_at > unixepoch('subsec')) AND ${VISIBLE})`)
+    .bind(id, version, Number(trading), uid);
 
 // Runs `attempt` again if another write changed the market in between.
 async function withRetry<T>(attempt: () => Promise<T>): Promise<T> {
@@ -284,7 +312,10 @@ async function join(ctx: Ctx, data: Body) {
 }
 
 async function me(ctx: Ctx) {
-  return {user: ctx.user ? userJson(ctx.user) : null, email: ctx.email};
+  const avatar = ctx.user && await ctx.db.prepare("SELECT avatar IS NOT NULL AS present FROM profiles WHERE user_id = ?")
+    .bind(ctx.user.id).first<number>("present");
+  return {user: ctx.user ? userJson({...ctx.user, balance: await availableBalance(ctx.db, ctx.user.id) ?? 0}) : null,
+    email: ctx.email, has_avatar: !!avatar};
 }
 
 async function listMarkets(ctx: Ctx) {
@@ -295,14 +326,20 @@ async function listMarkets(ctx: Ctx) {
 
 async function marketDetail(ctx: Ctx, id: number) {
   const uid = uidOf(ctx), db = ctx.db;
-  const [record, hist, recent, pos] = await db.batch<MarketRow & Record<string, unknown>>([
+  const [record, hist, recent, pos, reserved, balance, levels, vote] = await db.batch<MarketRow & BookLevel & Record<string, unknown>>([
     visibleMarket(db, id, uid),
-    db.prepare(`SELECT ts, p, prices_json FROM (SELECT id, ts, p_yes_after AS p, prices_after_json AS prices_json FROM trades WHERE market_id = ?
+    db.prepare(`SELECT ts, p, prices_json FROM (SELECT id, ts, p_yes_after AS p, prices_after_json AS prices_json FROM trades WHERE market_id = ? AND peer = 0
                ORDER BY id DESC LIMIT 1001) ORDER BY id`).bind(id),
     db.prepare(`SELECT CASE WHEN t.anonymous = 1 THEN NULL ELSE u.name END AS name,
                t.anonymous, t.side, t.shares, t.credits, t.ts FROM trades t
                JOIN users u ON u.id = t.user_id WHERE t.market_id = ? ORDER BY t.id DESC LIMIT 20`).bind(id),
     db.prepare(`SELECT outcome_id, shares FROM (${POSITION_SELECT}) WHERE market_id = ? AND user_id = ?`).bind(id, uid),
+    reservedSells(db, uid, id),
+    db.prepare(`SELECT MAX(0, balance - ${RESERVED_CREDITS}) AS balance FROM users WHERE id = ?`).bind(uid),
+    bookLevels(db, id),
+    db.prepare(`SELECT v.truthful FROM markets m LEFT JOIN groups g ON g.id = m.group_id
+      LEFT JOIN reputation_votes v ON v.market_id = m.id AND v.voter_id = ?2
+      WHERE m.id = ?1 AND ${CAN_RATE}`).bind(id, uid),
   ]);
   const m = record!.results[0];
   if (!m) throw new ApiError(404, "No such market.");
@@ -320,15 +357,41 @@ async function marketDetail(ctx: Ctx, id: number) {
       })),
     ],
     trades: recent!.results,
+    order_book: levels!.results,
+    reputation_vote: vote!.results[0] ?? null,
     position: {yes: 0, no: 0, ...held},
+    available_balance: balance!.results[0]?.balance ?? null,
+    available_position: Object.fromEntries(market.outcomes.map(o => [o.id,
+      Math.max(0, (held[o.id] ?? 0) - Number(reserved!.results.find(r => r.side === o.id)?.shares ?? 0))])),
   };
 }
 
+type BookLevel = {side: string; action: "buy" | "sell"; price: number; quantity: number};
+
+function bookLevels(db: D1Database, id: number) {
+  return db.prepare(`SELECT o.side, o.action, o.limit_price AS price, SUM(${ORDER_REMAINING}) AS quantity
+    FROM limit_orders o JOIN markets m ON m.id = o.market_id LEFT JOIN groups g ON g.id = m.group_id
+    WHERE o.market_id = ? AND ${ACTIVE_ORDER} AND ${ORDER_VISIBLE}
+    GROUP BY o.side, o.action, o.limit_price
+    ORDER BY o.side, o.action, CASE WHEN o.action = 'buy' THEN -o.limit_price ELSE o.limit_price END`).bind(id);
+}
+
+function csvText(value: string) {
+  const safe = /^[\s\p{Cf}]*[=+@-]|^[\t\r\n]/u.test(value) ? "'" + value : value;
+  return '"' + safe.replaceAll('"', '""') + '"';
+}
+
 async function exportOrderBook(ctx: Ctx, id: number): Promise<Response> {
-  await getMarket(ctx.db, id, uidOf(ctx));
+  const [record, book] = await ctx.db.batch<MarketRow & BookLevel>([
+    visibleMarket(ctx.db, id, uidOf(ctx)), bookLevels(ctx.db, id),
+  ]);
+  const m = record!.results[0];
+  if (!m) throw new ApiError(404, "No such market.");
   const snapshot = new Date().toISOString();
-  // LMSR executes against the market maker immediately. Its public resting book has zero rows.
-  const csv = "market_id,market_name,outcome,order_side,price,available_quantity,snapshot_timestamp\r\n";
+  const names = new Map(options(m).map(o => [o.id, csvText(o.name)]));
+  const name = csvText(m.question);
+  const csv = ["market_id,market_name,outcome,order_side,price,available_quantity,snapshot_timestamp",
+    ...book!.results.map(o => [id, name, names.get(o.side), o.action, o.price, o.quantity, snapshot].join(",")), ""].join("\r\n");
   return new Response(csv, {headers: {
     "Content-Type": "text/csv; charset=utf-8",
     "Content-Disposition": `attachment; filename="market-${id}-orderbook-${snapshot.slice(0, 10)}.csv"`,
@@ -385,7 +448,7 @@ async function trade(ctx: Ctx, id: number, data: Body) {
   if (typeof side !== "string" || (action !== "buy" && action !== "sell")) throw new ApiError(400, "Bad trade.");
   const amount = numberField(data, "amount", action === "buy" ? "Amount" : "Shares");
 
-  return withRetry(async () => {
+  const fill = await withRetry(async () => {
     const m = await getMarket(db, id, uid);
     if (m.status !== "open") throw new ApiError(400, "Trading has ended on this market.");
     if (m.closes_at <= now()) throw new ApiError(400, "Trading has closed on this market.");
@@ -394,11 +457,13 @@ async function trade(ctx: Ctx, id: number, data: Body) {
     if (!choice) throw new ApiError(400, "Unknown outcome.");
     const values = prices(m.b, outcomes), price = values[index]!;
     const limits = tradeLimits(m.b, values, index);
-    const [userRow, pos] = await db.batch<{balance: number} & MarketPosition>([
-      db.prepare("SELECT balance FROM users WHERE id = ?").bind(uid), positionsFor(db, m, uid),
+    const [userRow, pos, reserved] = await db.batch<{balance: number; side: string} & MarketPosition>([
+      db.prepare(`SELECT balance - ${RESERVED_CREDITS} AS balance FROM users WHERE id = ?`).bind(uid), positionsFor(db, m, uid),
+      reservedSells(db, uid, id),
     ]);
     const balance = userRow!.results[0]?.balance ?? 0;
-    const held = pos!.results.find(row => row.outcome_id === side)?.shares ?? 0;
+    const held = Math.max(0, (pos!.results.find(row => row.outcome_id === side)?.shares ?? 0)
+      - (reserved!.results.find(row => row.side === side)?.shares ?? 0));
 
     let shares: number, credits: number;
     if (action === "buy") {
@@ -409,39 +474,189 @@ async function trade(ctx: Ctx, id: number, data: Body) {
       shares = sharesForCredits(m.b, price, credits);
     } else {
       if (amount < .01) throw new ApiError(400, "Enter how many shares to sell (at least 0.01).");
-      if (amount > held + 1e-6) throw new ApiError(400, `You only hold ${held.toFixed(2)} ${choice.name} shares.`);
+      if (amount > held + 1e-6) throw new ApiError(400, `You only have available ${held.toFixed(2)} ${choice.name} shares.`);
       if (limits.sellShares < .01) throw new ApiError(400, "This outcome is at the market's price limit.");
       shares = -Math.min(amount, held, limits.sellShares);
       credits = tradeCost(m.b, price, shares);
     }
-    choice.quantity += shares;
-    const after = prices(m.b, outcomes);
-    const pYes = m.outcomes_json ? null : after[0]!;
-    // Both layouts use the same market version and balance guard.
-    const positionWrites = m.outcomes_json ? [
-      db.prepare(`INSERT INTO outcome_positions (user_id, market_id, outcome_id, shares)
-        VALUES (?, ?, ?, MAX(0, ?)) ON CONFLICT(user_id, market_id, outcome_id)
-        DO UPDATE SET shares = shares + ?`).bind(uid, id, side, shares, shares),
-      db.prepare("UPDATE markets SET outcomes_json = ?, version = version + 1 WHERE id = ?").bind(JSON.stringify(outcomes), id),
-    ] : [
-      db.prepare("INSERT OR IGNORE INTO positions (user_id, market_id) VALUES (?, ?)").bind(uid, id),
-      db.prepare(`UPDATE positions SET ${side === "yes" ? "yes" : "no"} = ${side === "yes" ? "yes" : "no"} + ?
-        WHERE user_id = ? AND market_id = ?`).bind(shares, uid, id),
-      db.prepare("UPDATE markets SET q_yes = ?, q_no = ?, version = version + 1 WHERE id = ?")
-        .bind(outcomes[0]!.quantity, outcomes[1]!.quantity, id),
-    ];
-    const [, balanceWrite] = await db.batch<{balance: number}>([
-      guard(db, id, m.version, uid, now()),
-      db.prepare("UPDATE users SET balance = balance - ? WHERE id = ? RETURNING balance").bind(credits, uid),
-      ...positionWrites,
-      db.prepare(`INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts, anonymous, prices_after_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .bind(uid, id, side, shares, credits, pYes ?? 0, now(), Number(anonymous), m.outcomes_json ? JSON.stringify(after) : null),
-    ]);
-    return {shares, credits, balance: balanceWrite!.results[0]!.balance, p_yes: pYes, prices: after,
+    const after = await executeFill(db, m, uid, side, shares, credits, anonymous, outcomes, index);
+    return {shares, credits, p_yes: m.outcomes_json ? null : after[0]!, prices: after,
       unspent: action === "buy" ? Math.max(0, amount - credits) : 0,
       unsold: action === "sell" ? Math.max(0, amount + shares) : 0};
   });
+  await processLimitOrders(ctx, id);
+  return {...fill, balance: await availableBalance(db, uid) ?? 0};
+}
+
+async function executeFill(db: D1Database, m: MarketRow, uid: number, side: string, shares: number,
+                           credits: number, anonymous: boolean, outcomes: Outcome[], index: number, order?: LimitOrder) {
+  const id = m.id;
+  outcomes[index]!.quantity += shares;
+  const after = prices(m.b, outcomes);
+  const marketWrite = m.outcomes_json
+    ? db.prepare("UPDATE markets SET outcomes_json = ?, version = version + 1 WHERE id = ?").bind(JSON.stringify(outcomes), id)
+    : db.prepare("UPDATE markets SET q_yes = ?, q_no = ?, version = version + 1 WHERE id = ?")
+      .bind(outcomes[0]!.quantity, outcomes[1]!.quantity, id);
+  await db.batch([
+    guard(db, id, m.version, uid, true),
+    ...(order ? orderFill(db, order, Math.abs(shares)) : []),
+    ...executionWrites(db, m, uid, side, shares, credits, anonymous, after, now()),
+    marketWrite,
+  ]);
+  return after;
+}
+
+function executionWrites(db: D1Database, m: MarketRow, uid: number, side: string, shares: number, credits: number,
+                         anonymous: boolean, pricesAfter: number[], ts: number, peer = false) {
+  const id = m.id;
+  const positionWrites = m.outcomes_json ? [
+    db.prepare(`INSERT INTO outcome_positions (user_id, market_id, outcome_id, shares)
+      VALUES (?, ?, ?, MAX(0, ?)) ON CONFLICT(user_id, market_id, outcome_id)
+      DO UPDATE SET shares = shares + ?`).bind(uid, id, side, shares, shares),
+  ] : [
+    db.prepare("INSERT OR IGNORE INTO positions (user_id, market_id) VALUES (?, ?)").bind(uid, id),
+    db.prepare(`UPDATE positions SET ${side === "yes" ? "yes" : "no"} = ${side === "yes" ? "yes" : "no"} + ?
+      WHERE user_id = ? AND market_id = ?`).bind(shares, uid, id),
+  ];
+  return [
+    ...(credits > 0 ? [creditGuard(db, uid, credits)] : []),
+    db.prepare("UPDATE users SET balance = balance - ? WHERE id = ?").bind(credits, uid),
+    ...positionWrites,
+    db.prepare(`INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts, anonymous, prices_after_json, peer)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(uid, id, side, shares, credits, m.outcomes_json ? 0 : pricesAfter[0]!, ts, Number(anonymous),
+        m.outcomes_json ? JSON.stringify(pricesAfter) : null, Number(peer)),
+  ];
+}
+
+type LimitOrder = {
+  id: number; user_id: number; side: string; action: "buy" | "sell"; quantity: number; remaining: number;
+  limit_price: number; anonymous: number;
+};
+
+function orderFill(db: D1Database, order: LimitOrder, shares: number) {
+  const remaining = order.remaining - shares;
+  return [
+    db.prepare("INSERT INTO guard (ok) SELECT NULL WHERE NOT EXISTS (SELECT 1 FROM limit_orders WHERE id = ? AND status = 'pending')")
+      .bind(order.id),
+    db.prepare("UPDATE limit_orders SET filled_quantity = ?, status = ? WHERE id = ?")
+      .bind(order.quantity - remaining, remaining === 0 ? "filled" : "pending", order.id),
+  ];
+}
+
+async function matchOrders(db: D1Database, m: MarketRow, first: LimitOrder, second: LimitOrder, quotes: number[]) {
+  const buyer = first.action === "buy" ? first : second;
+  const seller = first.action === "sell" ? first : second;
+  const shares = Math.min(buyer.remaining, seller.remaining);
+  const credits = shares * first.limit_price;
+  const ts = now();
+  await db.batch([
+    guard(db, m.id, m.version, buyer.user_id, true),
+    guard(db, m.id, m.version, seller.user_id, true),
+    ...orderFill(db, buyer, shares), ...orderFill(db, seller, shares),
+    ...executionWrites(db, m, buyer.user_id, buyer.side, shares, credits, !!buyer.anonymous, quotes, ts, true),
+    ...executionWrites(db, m, seller.user_id, seller.side, -shares, -credits, !!seller.anonymous, quotes, ts, true),
+    db.prepare("UPDATE markets SET version = version + 1 WHERE id = ?").bind(m.id),
+  ]);
+}
+
+async function placeLimitOrder(ctx: Ctx, id: number, data: Body) {
+  const {db} = ctx, user = account(ctx);
+  const {side, action, anonymous} = data;
+  if (typeof side !== "string" || (action !== "buy" && action !== "sell")
+      || (anonymous !== undefined && typeof anonymous !== "boolean")) throw new ApiError(400, "Bad limit order.");
+  const quantity = numberField(data, "quantity", "Quantity");
+  const limit = numberField(data, "limit_price", "Limit price");
+  if (quantity < .01 || limit < .01 || limit > .99) {
+    throw new ApiError(400, "Use at least 0.01 shares and a limit from 0.01 to 0.99 credits.");
+  }
+
+  const order = await withRetry(async () => {
+    const m = await getMarket(db, id, user.id);
+    if (m.status !== "open" || m.closes_at <= now()) throw new ApiError(400, "Trading has closed on this market.");
+    if (!options(m).some(o => o.id === side)) throw new ApiError(400, "Unknown outcome.");
+    const locks = [];
+    if (action === "buy") {
+      const required = quantity * limit;
+      if (required > (await availableBalance(db, user.id) ?? 0) + 1e-9) {
+        throw new ApiError(400, "You don't have enough available credits for this order.");
+      }
+      locks.push(creditGuard(db, user.id, required));
+    } else {
+      const [positions, reserved] = await db.batch<MarketPosition & {side: string}>([
+        positionsFor(db, m, user.id), reservedSells(db, user.id, id),
+      ]);
+      const held = positions!.results.find(p => p.outcome_id === side)?.shares ?? 0;
+      const locked = reserved!.results.find(p => p.side === side)?.shares ?? 0;
+      if (quantity > held - locked + 1e-9) throw new ApiError(400, "You don't have enough available shares for this order.");
+    }
+    const writes = await db.batch([
+      guard(db, id, m.version, user.id, true),
+      ...locks,
+      db.prepare(`INSERT INTO limit_orders (user_id, market_id, side, action, quantity, limit_price, anonymous)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).bind(user.id, id, side, action, quantity, limit, Number(anonymous ?? !!user.anonymous_mode)),
+      db.prepare("UPDATE markets SET version = version + 1 WHERE id = ?").bind(id),
+    ]);
+    return writes.at(-2)!.meta.last_row_id;
+  });
+  await processLimitOrders(ctx, id);
+  const current = await db.prepare("SELECT status, filled_quantity FROM limit_orders WHERE id = ?")
+    .bind(order).first<{status: string; filled_quantity: number}>();
+  return {id: order, ...current, balance: await availableBalance(db, user.id) ?? 0};
+}
+
+async function cancelLimitOrder(ctx: Ctx, id: number) {
+  const {db} = ctx, uid = account(ctx).id;
+  const cancelled = await db.prepare("UPDATE limit_orders SET status = 'cancelled' WHERE id = ? AND user_id = ? AND status = 'pending'")
+    .bind(id, uid).run();
+  if (!cancelled.meta.changes) throw new ApiError(404, "No pending order found.");
+  return {balance: await availableBalance(db, uid) ?? 0};
+}
+
+async function processLimitOrders(ctx: Ctx, id: number) {
+  try {
+    const {db} = ctx;
+    const fillNext = () => withRetry(async () => {
+      const [market, queue] = await db.batch<MarketRow & LimitOrder>([
+        db.prepare(MARKET_SELECT + " WHERE m.id = ?").bind(id),
+        db.prepare(`SELECT o.*, ${ORDER_REMAINING} AS remaining FROM limit_orders o JOIN markets m ON m.id = o.market_id
+          LEFT JOIN groups g ON g.id = m.group_id WHERE o.market_id = ? AND ${ACTIVE_ORDER} AND ${ORDER_VISIBLE}
+          ORDER BY o.id`).bind(id),
+      ]);
+      const m = market!.results[0];
+      if (!m || !queue!.results.length) return false;
+      const outcomes = options(m);
+      const values = prices(m.b, outcomes);
+      const bids = queue!.results.filter(o => o.action === "buy").sort((a, b) => b.limit_price - a.limit_price || a.id - b.id);
+      const asks = queue!.results.filter(o => o.action === "sell").sort((a, b) => a.limit_price - b.limit_price || a.id - b.id);
+      for (const taker of queue!.results) {
+        const buy = taker.action === "buy";
+        for (const maker of buy ? asks : bids) {
+          if (buy ? maker.limit_price > taker.limit_price : maker.limit_price < taker.limit_price) break;
+          if (maker.side !== taker.side || maker.id >= taker.id || maker.user_id === taker.user_id) continue;
+          await matchOrders(db, m, maker, taker, values);
+          return true;
+        }
+      }
+      for (const order of queue!.results) {
+        const index = outcomes.findIndex(o => o.id === order.side);
+        const shares = order.action === "buy" ? order.remaining : -order.remaining;
+        const limits = tradeLimits(m.b, values, index);
+        const credits = tradeCost(m.b, values[index]!, shares);
+        if (shares > 0 ? !Number.isFinite(credits) || credits > limits.buyCredits : -shares > limits.sellShares) continue;
+        const quoted = outcomes.map((o, i) => i === index ? {...o, quantity: o.quantity + shares} : o);
+        const lastPrice = prices(m.b, quoted)[index]!;
+        if (shares > 0 ? lastPrice > order.limit_price : lastPrice < order.limit_price) continue;
+        await executeFill(db, m, order.user_id, order.side, shares, credits, !!order.anonymous, outcomes, index, order);
+        return true;
+      }
+      return false;
+    });
+    while (await fillNext()) { /* Every fill changes the quote for the next order. */ }
+  } catch (e) {
+    // The initiating trade/order is already committed. A later price update can retry the queue.
+    console.error("limit order execution:", errorText(e));
+  }
 }
 
 async function resolve(ctx: Ctx, id: number, data: Body) {
@@ -497,11 +712,11 @@ function valuePosition(row: Held) {
 type PortfolioSnapshot = {ts: number; value: number; pnl: number};
 async function portfolio(ctx: Ctx) {
   const uid = account(ctx).id, db = ctx.db;
-  const [cash, positions, checkpoint, executions, recent, saved] = await db.batch<
-    Held & Execution & PortfolioSnapshot & {balance: number; visible: number; last_trade: number;
+  const [cash, positions, checkpoint, executions, recent, saved, orders] = await db.batch<
+    Held & Execution & PortfolioSnapshot & LimitOrder & {balance: number; reserved_credits: number; visible: number; last_trade: number;
     realized_sales: number; positions_json: string; label: string | null; outcome_name: string | null; event: string}
   >([
-    db.prepare("SELECT balance FROM users WHERE id = ?").bind(uid),
+    db.prepare(`SELECT balance, ${RESERVED_CREDITS} AS reserved_credits FROM users WHERE id = ?`).bind(uid),
     db.prepare(`SELECT p.*, m.id, m.question, m.status, m.outcome, m.b, m.q_yes, m.q_no, m.outcomes_json,
         ${VISIBLE} AS visible
       FROM (${POSITION_SELECT}) p JOIN markets m ON m.id = p.market_id LEFT JOIN groups g ON g.id = m.group_id
@@ -523,6 +738,9 @@ async function portfolio(ctx: Ctx) {
       WHERE p.user_id = ? AND m.status <> 'open' GROUP BY m.id
       ) ORDER BY ts DESC LIMIT 50`).bind(uid, uid, uid, uid, uid),
     db.prepare("SELECT ts, value, pnl FROM portfolio_snapshots WHERE user_id = ? ORDER BY day").bind(uid),
+    db.prepare(`SELECT o.*, ${ORDER_REMAINING} AS remaining, m.question, m.outcomes_json, m.q_yes, m.q_no, ${VISIBLE} AS visible
+      FROM limit_orders o JOIN markets m ON m.id = o.market_id LEFT JOIN groups g ON g.id = m.group_id
+      WHERE o.user_id = ? AND ${ACTIVE_ORDER} ORDER BY o.id DESC`).bind(uid, uid),
   ]);
   const ts = now();
   const old = checkpoint!.results[0];
@@ -557,7 +775,13 @@ async function portfolio(ctx: Ctx) {
     .bind(uid, basis.lastTrade, basis.realizedSales, JSON.stringify(basis.positions)));
   await db.batch(writes);
 
-  return {positions: valued, balance, holdings, value, realized, unrealized, pnl,
+  const reserved = cash!.results[0]!.reserved_credits;
+  return {positions: valued, balance: Math.max(0, balance - reserved), reserved, holdings, value, realized, unrealized, pnl,
+    pending_orders: orders!.results.map(o => ({
+      id: o.id, action: o.action, quantity: o.remaining, limit_price: o.limit_price, anonymous: !!o.anonymous,
+      market_id: o.visible ? o.market_id : null, question: o.visible ? o.question : "Restricted market",
+      outcome: o.visible ? options(o).find(outcome => outcome.id === o.side)?.name : "Restricted outcome",
+    })),
     return_percent: 100 * pnl / START_BALANCE, starting_credit: START_BALANCE,
     other_credits: value - START_BALANCE - pnl, transactions: recent!.results,
     history: [...saved!.results.filter(point => Math.floor(point.ts / 86400) !== day), snapshot]};
@@ -687,7 +911,219 @@ async function saveSettings(ctx: Ctx, data: Body) {
     .bind(notify === undefined ? null : Number(notify), anonymous_mode === undefined ? null : Number(anonymous_mode), user.id)
     .first<UserRow>();
   if (!updated) throw new ApiError(404, "No such account.");
-  return {user: userJson(updated)};
+  return {user: userJson({...updated, balance: await availableBalance(ctx.db, user.id) ?? 0})};
+}
+
+const PROFILE_VISIBLE = "u.id = ? AND (u.anonymous_mode = 0 OR u.id = ?)";
+interface Profile {
+  id: number; name: string; bio: string; class_year: number | null; major: string; has_avatar: number;
+}
+type ProfilePerson = Pick<Profile, "id" | "name">;
+
+async function getProfile(ctx: Ctx, id: number) {
+  const uid = uidOf(ctx);
+  const [record, connections, reputation, reportable] = await ctx.db.batch<
+    Profile & {direction: "follower" | "following"; positive: number; total: number; question: string; reviewed: number | null;
+      reported: number | null}>([
+    ctx.db.prepare(`SELECT u.id, u.name, COALESCE(p.bio, '') AS bio, p.class_year,
+      COALESCE(p.major, '') AS major, p.avatar IS NOT NULL AS has_avatar
+    FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE ${PROFILE_VISIBLE}`)
+      .bind(id, uid),
+    ctx.db.prepare(`SELECT u.id, u.name, c.direction FROM (
+      SELECT follower_id AS user_id, 'follower' AS direction FROM follows WHERE followed_id = ?1
+      UNION ALL
+      SELECT followed_id, 'following' FROM follows WHERE follower_id = ?1
+    ) c JOIN users u ON u.id = c.user_id
+    WHERE u.anonymous_mode = 0 OR u.id = ?2
+    ORDER BY u.name COLLATE NOCASE, u.id`).bind(id, uid),
+    ctx.db.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(v.truthful), 0) AS positive FROM reputation_votes v
+      JOIN markets m ON m.id = v.market_id LEFT JOIN groups g ON g.id = m.group_id
+      WHERE m.creator_id = ? AND ${PUBLIC_SETTLEMENT}`).bind(id),
+    ctx.db.prepare(`SELECT m.id, m.question, r.created AS reported, r.reviewed
+      FROM markets m LEFT JOIN groups g ON g.id = m.group_id LEFT JOIN reputation_reports r ON r.market_id = m.id
+      WHERE m.creator_id = ?1 AND m.creator_id = ?2 AND ${PUBLIC_SETTLEMENT}
+      AND EXISTS (SELECT 1 FROM reputation_votes WHERE market_id = m.id AND truthful = 0)
+      ORDER BY m.resolved_at DESC, m.id DESC`).bind(id, uid),
+  ]);
+  const profile = record!.results[0];
+  if (!profile) throw new ApiError(404, "Profile unavailable.");
+  const followers: ProfilePerson[] = [], following: ProfilePerson[] = [];
+  for (const row of connections!.results) {
+    (row.direction === "follower" ? followers : following).push({id: row.id, name: row.name});
+  }
+  const {positive, total} = reputation!.results[0]!;
+  return {profile: {...profile, has_avatar: !!profile.has_avatar}, followers, following,
+    reputation: {positive, total, starting: START_REPUTATION, score: START_REPUTATION + positive - (total - positive)},
+    reportable_markets: reportable!.results,
+    is_following: followers.some(person => person.id === uid)};
+}
+
+async function rateSettlement(ctx: Ctx, id: number, data: Body) {
+  const uid = account(ctx).id;
+  if (typeof data.truthful !== "boolean") throw new ApiError(400, "Choose how you would rate the settlement.");
+  const result = await ctx.db.prepare(`INSERT INTO reputation_votes (market_id, voter_id, truthful)
+    SELECT m.id, ?2, ?3 FROM markets m LEFT JOIN groups g ON g.id = m.group_id WHERE m.id = ?1 AND ${CAN_RATE}
+    ON CONFLICT (market_id, voter_id) DO NOTHING`).bind(id, uid, Number(data.truthful)).run();
+  if (!result.meta.changes) throw new ApiError(409, "This market is unavailable for voting or you have already voted.");
+  return {truthful: Number(data.truthful)};
+}
+
+async function reportReputation(ctx: Ctx, id: number, data: Body) {
+  const reason = textField(data, "reason", 10, 1000, "Report");
+  const saved = await ctx.db.prepare(`INSERT INTO reputation_reports (market_id, reason, created)
+    SELECT m.id, ?, ? FROM markets m LEFT JOIN groups g ON g.id = m.group_id
+    WHERE m.id = ? AND m.creator_id = ? AND ${PUBLIC_SETTLEMENT}
+    AND EXISTS (SELECT 1 FROM reputation_votes WHERE market_id = m.id AND truthful = 0)
+    ON CONFLICT (market_id) DO NOTHING`).bind(reason, now(), id, account(ctx).id).run();
+  if (!saved.meta.changes) throw new ApiError(409, "This market is unavailable for reporting or already has a report.");
+  return {ok: true};
+}
+
+async function reputationReports(ctx: Ctx) {
+  if (!account(ctx).is_admin) throw new ApiError(403, "Only the admin can see this.");
+  const {results} = await ctx.db.prepare(`SELECT m.id, m.question, u.name, r.reason, r.created,
+    (SELECT COUNT(*) FROM reputation_votes WHERE market_id = m.id AND truthful = 0) AS negative_votes
+    FROM reputation_reports r JOIN markets m ON m.id = r.market_id JOIN users u ON u.id = m.creator_id
+    LEFT JOIN groups g ON g.id = m.group_id
+    WHERE r.reviewed IS NULL AND ${PUBLIC_SETTLEMENT}
+    ORDER BY r.created, m.id`).all();
+  return {reports: results};
+}
+
+async function reviewReputationReport(ctx: Ctx, id: number) {
+  if (!account(ctx).is_admin) throw new ApiError(403, "Only the admin can review reports.");
+  const updated = await ctx.db.prepare(`UPDATE reputation_reports SET reviewed = ? WHERE market_id = ? AND reviewed IS NULL
+    AND EXISTS (SELECT 1 FROM markets m LEFT JOIN groups g ON g.id = m.group_id
+      WHERE m.id = reputation_reports.market_id AND ${PUBLIC_SETTLEMENT})`).bind(now(), id).run();
+  if (!updated.meta.changes) throw new ApiError(404, "No open report found.");
+  return {ok: true};
+}
+
+async function setFollow(ctx: Ctx, id: number, data: Body) {
+  const uid = account(ctx).id;
+  if (typeof data.following !== "boolean") throw new ApiError(400, "Choose whether to follow this person.");
+  if (id === uid) throw new ApiError(400, "You can't follow yourself.");
+  if (data.following) {
+    const followed = await ctx.db.prepare(`INSERT INTO follows (follower_id, followed_id)
+      SELECT ?, id FROM users WHERE id = ? AND anonymous_mode = 0
+      ON CONFLICT (follower_id, followed_id) DO UPDATE SET followed_id = excluded.followed_id
+      RETURNING followed_id`).bind(uid, id).first();
+    if (!followed) throw new ApiError(404, "Profile unavailable.");
+  } else {
+    await ctx.db.prepare("DELETE FROM follows WHERE follower_id = ? AND followed_id = ?").bind(uid, id).run();
+  }
+  return getProfile(ctx, id);
+}
+
+async function peopleActivity(ctx: Ctx, scope: "recent" | "following") {
+  const uid = uidOf(ctx);
+  const {results} = await ctx.db.prepare(`WITH activity AS (
+    SELECT id AS event_id, user_id, market_id, side, shares, ts, 'trade' AS kind FROM trades WHERE anonymous = 0
+    UNION ALL
+    SELECT id, creator_id, id, NULL, NULL, created, 'market' FROM markets
+  )
+  SELECT a.kind, a.ts, a.shares, u.id AS user_id, u.name, p.avatar IS NOT NULL AS has_avatar,
+    m.id AS market_id, m.question, m.outcomes_json, m.q_yes, m.q_no, a.side
+  FROM activity a JOIN users u ON u.id = a.user_id JOIN markets m ON m.id = a.market_id
+  LEFT JOIN groups g ON g.id = m.group_id LEFT JOIN profiles p ON p.user_id = u.id
+  WHERE u.anonymous_mode = 0 AND ${VISIBLE}
+    AND (NOT ? OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = ? AND f.followed_id = u.id))
+  ORDER BY a.ts DESC, a.event_id DESC, a.kind LIMIT 50`).bind(uid, Number(scope === "following"), uid)
+    .all<MarketRow & {kind: "trade" | "market"; ts: number; shares: number | null; user_id: number; name: string;
+      has_avatar: number; market_id: number; side: string | null}>();
+  return {activity: results.map(row => ({
+    kind: row.kind, ts: row.ts, market_id: row.market_id, question: row.question,
+    person: {id: row.user_id, name: row.name, has_avatar: !!row.has_avatar},
+    shares: row.shares, outcome: row.kind === "trade" ? outcomeName(row, row.side) : null,
+  }))};
+}
+
+const CHAT_ACCESS = `(?1 IS NULL OR EXISTS (
+  SELECT 1 FROM group_members WHERE group_id = ?1 AND user_id = ?2
+))`;
+
+async function chatMessages(ctx: Ctx, room: "general" | number) {
+  const group = room === "general" ? null : room, uid = account(ctx).id;
+  const [access, messages] = await ctx.db.batch([
+    ctx.db.prepare(`SELECT 1 WHERE ${CHAT_ACCESS}`).bind(group, uid),
+    ctx.db.prepare(`SELECT c.id, c.message, c.ts, c.user_id = ?2 AS own,
+      CASE WHEN u.anonymous_mode = 0 THEN u.name END AS name
+      FROM chat_messages c JOIN users u ON u.id = c.user_id
+      WHERE c.group_id IS ?1 AND ${CHAT_ACCESS} ORDER BY c.id DESC LIMIT 50`).bind(group, uid),
+  ]);
+  if (!access!.results.length) throw new ApiError(404, "Chat room unavailable.");
+  return {messages: messages!.results.reverse()};
+}
+
+async function sendChatMessage(ctx: Ctx, room: "general" | number, data: Body) {
+  const group = room === "general" ? null : room, uid = account(ctx).id;
+  const message = textField(data, "message", 1, 1000, "Message");
+  const sent = await ctx.db.prepare(`INSERT INTO chat_messages (group_id, user_id, message, ts)
+    SELECT ?1, ?2, ?3, ?4 WHERE ${CHAT_ACCESS}`).bind(group, uid, message, now()).run();
+  if (!sent.meta.changes) throw new ApiError(404, "Chat room unavailable.");
+  return {id: sent.meta.last_row_id};
+}
+
+async function getAvatar(ctx: Ctx, id: number): Promise<Response> {
+  const avatar = await ctx.db.prepare(`SELECT p.avatar FROM users u JOIN profiles p ON p.user_id = u.id WHERE ${PROFILE_VISIBLE}`)
+    .bind(id, uidOf(ctx)).first<number[]>("avatar");
+  if (!avatar) throw new ApiError(404, "Profile photo unavailable.");
+  return new Response(new Uint8Array(avatar), {headers: {
+    "Content-Type": "image/jpeg", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+  }});
+}
+
+function profilePhoto(value: unknown): Uint8Array {
+  const invalid = new ApiError(400, "Upload a JPEG profile photo no larger than 256 × 256 pixels and 45 KB.");
+  if (typeof value !== "string" || value.length > 60_000) throw invalid;
+  let bytes: Uint8Array;
+  try { bytes = Uint8Array.from(atob(value), c => c.charCodeAt(0)); }
+  catch { throw invalid; }
+  if (bytes[0] !== 255 || bytes[1] !== 216 || bytes.at(-2) !== 255 || bytes.at(-1) !== 217) throw invalid;
+
+  // Check the frame size before the image can be served to other users.
+  let hasFrame = false;
+  for (let offset = 2; offset + 3 < bytes.length;) {
+    if (bytes[offset++] !== 255) break;
+    while (bytes[offset] === 255) offset++;
+    const marker = bytes[offset++];
+    const length = (bytes[offset]! << 8) + bytes[offset + 1]!;
+    if (length < 2 || offset + length > bytes.length - 2) break;
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (length < 8) break;
+      const height = (bytes[offset + 3]! << 8) + bytes[offset + 4]!;
+      const width = (bytes[offset + 5]! << 8) + bytes[offset + 6]!;
+      if (!width || !height || Math.max(width, height) > 256) break;
+      hasFrame = true;
+    }
+    if (marker === 0xda) {
+      if (hasFrame) return bytes;
+      break;
+    }
+    offset += length;
+  }
+  throw invalid;
+}
+
+async function saveProfile(ctx: Ctx, data: Body) {
+  const {id, name} = account(ctx);
+  const bio = data.bio === undefined ? null : textField(data, "bio", 0, 400, "Bio");
+  const major = data.major === undefined ? null : textField(data, "major", 0, 80, "Major");
+  const year = data.class_year ?? null;
+  if (year !== null && (typeof year !== "number" || !Number.isInteger(year) || year < 1900 || year > 2200)) {
+    throw new ApiError(400, "Enter a class year from 1900 to 2200.");
+  }
+  const avatar = data.avatar == null ? null : profilePhoto(data.avatar);
+  const saved = await ctx.db.prepare(`INSERT INTO profiles (user_id, bio, major, class_year, avatar)
+    VALUES (?1, COALESCE(?2, ''), COALESCE(?3, ''), ?4, ?5)
+    ON CONFLICT(user_id) DO UPDATE SET bio = COALESCE(?2, bio), major = COALESCE(?3, major),
+      class_year = CASE WHEN ?6 THEN excluded.class_year ELSE profiles.class_year END,
+      avatar = CASE WHEN ?7 THEN excluded.avatar ELSE profiles.avatar END
+    RETURNING bio, major, class_year, avatar IS NOT NULL AS has_avatar`)
+    .bind(id, bio, major, year, avatar, Number(data.class_year !== undefined), Number(data.avatar !== undefined))
+    .first<Omit<Profile, "id" | "name">>();
+  if (!saved) throw new Error("The profile wasn't saved.");
+  return {profile: {id, name, ...saved, has_avatar: !!saved.has_avatar}};
 }
 
 // Admin only: send yourself one email, and get back exactly what the mail service said.
@@ -713,7 +1149,7 @@ async function unsubscribe(request: Request, env: Env, url: URL): Promise<Respon
   const token = url.searchParams.get("t") || "";
   const page = (title: string, body: string, status = 200) => new Response(
     `<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${title} · Cauldet</title><body style="font-family:Helvetica,Arial,sans-serif;max-width:420px;margin:15vh auto;padding:0 24px;color:#0a0a0a">
+<title>${title} - Cauldet</title><body style="font-family:Helvetica,Arial,sans-serif;max-width:420px;margin:15vh auto;padding:0 24px;color:#0a0a0a">
 <p style="font-size:14px"><span style="color:#c41230">&#9679;</span> <b>cauldet</b></p><h1 style="font-weight:500">${title}</h1>${body}</body></html>`,
     {status, headers: {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}});
   const user = /^[a-f0-9]{32}$/.test(token)
@@ -964,12 +1400,26 @@ const ROUTES: Route[] = [ // method, path pattern, handler, who
   ["GET", /^\/api\/markets\/(\d+)$/, marketDetail, PUBLIC],
   ["GET", /^\/api\/markets\/(\d+)\/orderbook\.csv$/, exportOrderBook, PUBLIC],
   ["POST", /^\/api\/markets\/(\d+)\/trade$/, trade, ACCOUNT],
+  ["POST", /^\/api\/markets\/(\d+)\/limit-orders$/, placeLimitOrder, ACCOUNT],
+  ["POST", /^\/api\/limit-orders\/(\d+)\/cancel$/, cancelLimitOrder, ACCOUNT],
   ["POST", /^\/api\/markets\/(\d+)\/resolve$/, resolve, ACCOUNT],
+  ["POST", /^\/api\/markets\/(\d+)\/reputation-vote$/, rateSettlement, ACCOUNT],
+  ["POST", /^\/api\/markets\/(\d+)\/reputation-report$/, reportReputation, ACCOUNT],
   ["GET", /^\/api\/portfolio$/, portfolio, ACCOUNT],
   ["GET", /^\/api\/leaderboard$/, leaderboard, PUBLIC],
   ["GET", /^\/api\/admin\/users$/, adminUsers, ACCOUNT],
+  ["GET", /^\/api\/admin\/reputation-reports$/, reputationReports, ACCOUNT],
+  ["POST", /^\/api\/admin\/reputation-reports\/(\d+)\/review$/, reviewReputationReport, ACCOUNT],
   ["POST", /^\/api\/admin\/test-email$/, adminTestEmail, ACCOUNT],
   ["POST", /^\/api\/settings$/, saveSettings, ACCOUNT],
+  ["POST", /^\/api\/profile$/, saveProfile, ACCOUNT],
+  ["GET", /^\/api\/profiles\/(\d+)$/, getProfile, PUBLIC],
+  ["GET", /^\/api\/profiles\/(\d+)\/avatar$/, getAvatar, PUBLIC],
+  ["POST", /^\/api\/profiles\/(\d+)\/follow$/, setFollow, ACCOUNT],
+  ["GET", /^\/api\/people\/(recent)$/, peopleActivity, PUBLIC],
+  ["GET", /^\/api\/people\/(following)$/, peopleActivity, ACCOUNT],
+  ["GET", /^\/api\/chat\/(general|\d+)$/, chatMessages, ACCOUNT],
+  ["POST", /^\/api\/chat\/(general|\d+)$/, sendChatMessage, ACCOUNT],
   ["GET", /^\/api\/groups$/, listGroups, PUBLIC],
   ["POST", /^\/api\/groups$/, createGroup, ACCOUNT],
   ["GET", /^\/api\/groups\/(\d+)$/, groupDetail, PUBLIC],
@@ -1082,8 +1532,8 @@ async function previewFor(env: Env, path: string): Promise<Preview | null> {
     const mk = await publicMarket(env.DB, Number(m[2]));
     if (!mk) return null;
     const odds = mk.status === "void" ? "Voided" : mk.status === "resolved" ? `Resolved ${outcomeName(mk, mk.outcome)}` : mk.outcomes_json ? `${options(mk).length} outcomes` : `${chance(priceYes(mk.b, mk.q_yes, mk.q_no))} chance of YES`;
-    const when = mk.status !== "open" ? "" : ` · ${deadlineText(mk)}`;
-    return {title: mk.question, description: `${odds}${when} · ${mk.traders} trader${mk.traders === 1 ? "" : "s"} · Cauldet, the CMU prediction market`,
+    const when = mk.status !== "open" ? "" : `. ${deadlineText(mk)}`;
+    return {title: mk.question, description: `${odds}${when}. ${mk.traders} trader${mk.traders === 1 ? "" : "s"} on Cauldet, the CMU prediction market.`,
             image: `/og/m/${mk.id}.png`};
   }
   if (m) {
@@ -1112,7 +1562,7 @@ async function page(request: Request, env: Env, url: URL): Promise<Response> {
   if (pv) {
     const {title, description} = pv;
     const set = (value: string) => ({element(el: Element) { el.setAttribute("content", value); }});
-    rw = rw.on("title", {element(el) { el.setInnerContent(`${title} · Cauldet`); }})
+    rw = rw.on("title", {element(el) { el.setInnerContent(`${title} - Cauldet`); }})
       .on('meta[property="og:title"]', set(title))
       .on('meta[property="og:description"]', set(description))
       .on('meta[name="description"]', set(description));
@@ -1170,7 +1620,7 @@ async function cardFor(env: Env, id: number): Promise<Wanted | null> {
   if (!mk) return null;
   const p = priceYes(mk.b, mk.q_yes, mk.q_no);
   const card: Card = mk.status === "void" ? {question: mk.question, when: deadlineText(mk)} : mk.outcomes_json ? {question: mk.question, when: mk.status === "resolved"
-    ? `Winner: ${outcomeName(mk, mk.outcome)}` : `${options(mk).length} outcomes · ${deadlineText(mk)}`}
+    ? `Winner: ${outcomeName(mk, mk.outcome)}` : `${options(mk).length} outcomes. ${deadlineText(mk)}`}
     : {question: mk.question, p, outcome: mk.outcome === "yes" || mk.outcome === "no" ? mk.outcome : null, when: deadlineText(mk)};
   return {card, group: mk.group_id !== null, sig: JSON.stringify([3, card.question, card.outcome || (card.p == null ? null : chance(p)), card.when])};
 }

@@ -1,0 +1,4 @@
+CREATE TABLE IF NOT EXISTS profiles (
+    user_id INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+    bio TEXT NOT NULL DEFAULT '', class_year INTEGER, major TEXT NOT NULL DEFAULT '',
+    avatar BLOB);

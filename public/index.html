@@ -3,6 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<script>
+  // Apply the saved theme before the first paint.
+  let savedTheme;
+  try { savedTheme = localStorage.getItem("cauldet-theme"); } catch {}
+  document.documentElement.dataset.theme = savedTheme === "light" || savedTheme === "dark"
+    ? savedTheme : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+</script>
 <title>Cauldet</title>
 <meta name="description" content="cmu prediction market">
 <meta property="og:title" content="Cauldet">
@@ -19,7 +26,51 @@
 <header><div class="bar" id="bar"></div></header>
 <div id="feedback" role="status"></div>
 <main id="app" tabindex="-1"><p class="empty" role="status">Loading Cauldet…</p></main>
-<footer>Credits (cr) are in-game points only. They have no cash value and can't be bought, sold or cashed out.</footer>
+<footer>
+  <div class="footer-sections">
+    <section aria-labelledby="about-heading">
+      <h2 id="about-heading">About Cauldet</h2>
+      <p>Cauldet is a play-money prediction market for the Carnegie Mellon community. Use your CMU email to create markets and trade on campus questions, from shuttle schedules to tournament results. Anyone can browse public markets and the leaderboard.</p>
+    </section>
+    <section class="faq" aria-labelledby="faq-heading">
+      <h2 id="faq-heading">Frequently asked questions</h2>
+      <details class="disclosure">
+        <summary>What are credits?</summary>
+        <p>Every account starts with 1,000 credits. Credits are in-game points with no cash value. They can't be bought or cashed out.</p>
+      </details>
+      <details class="disclosure">
+        <summary>How are market prices and trade costs calculated?</summary>
+        <p>The automated market maker uses the logarithmic market scoring rule (LMSR). Each outcome is weighted by the exponential of its net share quantity divided by a liquidity constant. Its price is that weight divided by the sum of all outcome weights. A price of 0.65 credits is shown as 65%.</p>
+        <p>Outcomes start at equal prices. Buying raises an outcome's price, and selling lowers it. Market trades are priced across the full change in price, so a large order can have a different average price from the one shown before the trade.</p>
+      </details>
+      <details class="disclosure">
+        <summary>How do limit orders work?</summary>
+        <p>Set the highest price you'll pay or the lowest price you'll accept per share. Matching orders trade at the resting order's price, with the best price first and earlier orders first at the same price. Orders can fill in part. The market maker can fill the remaining shares if they all fit within your limit. You can cancel the rest in Portfolio.</p>
+      </details>
+      <details class="disclosure">
+        <summary>How are markets settled?</summary>
+        <p>The site admin or a market's group owner uses the published resolution criteria to settle it. Each winning share pays 1 credit. Other shares pay zero. If a market is voided, each share pays 1 credit divided by the number of outcomes.</p>
+      </details>
+      <details class="disclosure">
+        <summary>How are portfolio value and profit calculated?</summary>
+        <p>Portfolio value adds your credit balance, including credits reserved for open orders, to the current value of your open shares. For example, 20 shares at 0.65 credits are worth 13 credits.</p>
+        <p>Realized profit or loss is what you received from sales and settlements minus the cost of those shares. Unrealized profit or loss is what your remaining shares are worth at current prices minus their cost. Cost is tracked as a weighted average for each outcome.</p>
+      </details>
+      <details class="disclosure">
+        <summary>How does the leaderboard rank people?</summary>
+        <p>The public leaderboard ranks accounts by net worth, highest first. It adds credit balances to the current value of open positions. Holdings, trades, and settlements from private markets are excluded from the calculation. Accounts in anonymous mode are hidden.</p>
+      </details>
+      <details class="disclosure">
+        <summary>How is a creator’s reputation calculated?</summary>
+        <p>Everyone starts with 10 reputation points. After a public market settles, traders who took part can each vote once. An accurate vote adds one point to the creator's reputation, and an inaccurate vote subtracts one. Creators can privately report suspected coordinated downvoting from their profile.</p>
+      </details>
+      <details class="disclosure">
+        <summary>Will there be prizes for top leaderboard finishers?</summary>
+        <p>We may offer prizes for top finishers in future leaderboard competitions. Any prizes, eligibility rules, and scoring dates would be announced before a competition begins.</p>
+      </details>
+    </section>
+  </div>
+</footer>
 <script src="/app.js"></script>
 </body>
 </html>

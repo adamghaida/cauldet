@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS group_members (
     group_id INTEGER NOT NULL, user_id INTEGER NOT NULL, joined REAL NOT NULL,
     PRIMARY KEY (group_id, user_id));
 CREATE INDEX IF NOT EXISTS group_members_user ON group_members (user_id);
+-- Link-preview pictures, kept so each is rendered once per change. id 0 is the site's own card;
+-- otherwise the market id. `sig` records what the picture shows, to tell when it is out of date.
+CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, sig TEXT NOT NULL, png BLOB NOT NULL, made REAL NOT NULL);
 -- Always empty. Writes insert NULL here when a market changed underneath them,
 -- which fails the NOT NULL constraint and rolls the whole batch back.
 CREATE TABLE IF NOT EXISTS guard (ok INTEGER NOT NULL);

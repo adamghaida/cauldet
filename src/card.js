@@ -1,5 +1,5 @@
-// Draws the 1200x630 picture that chat apps show when someone shares a Cauldet link:
-// the question, the current chance in big numerals, and a meter. No image library:
+// The fallback link-preview picture, used when the hosted browser that normally draws it is
+// unavailable. Same content (question, chance, meter) in a blocky pixel font. No image library:
 // the picture is a grid of palette colours, written out as a PNG by hand.
 
 const W = 1200, H = 630;

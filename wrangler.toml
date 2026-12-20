@@ -24,6 +24,10 @@ ACCESS_AUD = "712bf10fde2b180e2d235658bbae04a068150cb657e14a6f68fc124825f404d5"
 MAIL_FROM = "Cauldet <notify@cauldet.adam.cm>"
 SITE_URL = "https://cauldet.adam.cm"
 
+# Cloudflare's hosted browser, used to draw link-preview pictures. Free plan: 10 minutes a day.
+[browser]
+binding = "BROWSER"
+
 [[d1_databases]]
 binding = "DB"
 database_name = "polycmu"

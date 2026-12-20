@@ -250,6 +250,7 @@ async function createMarket(ctx, data) {
     "INSERT INTO markets (question, description, creator_id, b, closes_at, created, group_id) VALUES (?, ?, ?, ?, ?, ?, ?)")
     .bind(question, description, ctx.user.id, LIQUIDITY, closesAt, now(), groupId).run();
   ctx.later(notifyNewMarket(ctx.env, ctx.db, res.meta.last_row_id));
+  ctx.later(prepareCard(ctx.env, res.meta.last_row_id));
   return {id: res.meta.last_row_id};
 }
 
@@ -714,7 +715,8 @@ function logout(env) {
 
 // ---- link previews ------------------------------------------------------------------
 // Chat apps don't run the page; they read its <meta> tags. So /m/3, /g/2 and /i/<code> serve the
-// normal page with tags describing that market, group or invite, and /og/... serves the picture.
+// normal page with tags describing that market, group or invite, and /og/... serves the picture,
+// photographed from a small web page by Cloudflare's hosted browser (card.js is the fallback).
 // Only what a signed-out visitor could see anyway is described: nothing from private groups.
 
 const chance = p => (p < 0.01 ? "<1" : p > 0.99 ? ">99" : Math.round(p * 100)) + "%";
@@ -764,16 +766,98 @@ async function page(request, env, url) {
   return rw.transform(res);
 }
 
-async function previewImage(env, path) {
+// The preview picture as a small web page, in the site's own style. Cloudflare's hosted browser
+// photographs it at 1200x630.
+function cardHtml(card) {
+  const head = `<!DOCTYPE html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@300;500;600&display=block">
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { width: 1200px; height: 630px; background: #fff; color: #0a0a0a; padding: 64px 72px;
+         font-family: "Hanken Grotesk", "Helvetica Neue", Arial, sans-serif; display: flex; flex-direction: column; }
+  .logo { display: flex; align-items: center; gap: 14px; font-size: 30px; font-weight: 600; letter-spacing: -0.02em; }
+  .logo i { width: 18px; height: 18px; border-radius: 50%; background: #c41230; }
+  .q { margin-top: 40px; font-size: 58px; line-height: 1.12; font-weight: 500; letter-spacing: -0.03em;
+       display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .q.long { font-size: 46px; }
+  .row { margin-top: auto; display: flex; align-items: baseline; gap: 24px; }
+  .big { font-size: 190px; line-height: 0.85; font-weight: 300; letter-spacing: -0.05em; }
+  .label { font-size: 28px; color: #5c5c5c; }
+  .meter { margin-top: 36px; height: 4px; background: #e4e4e4; }
+  .meter i { display: block; height: 100%; background: #c41230; }
+  .home { margin-top: auto; font-size: 150px; line-height: 0.95; font-weight: 500; letter-spacing: -0.05em; }
+  .rule { margin-top: 44px; height: 4px; background: #c41230; }
+</style></head><body><div class="logo"><i></i>cauldet</div>`;
+  if (card.question == null) {
+    return head + `<div class="home">cmu prediction<br>market</div><div class="rule"></div></body></html>`;
+  }
+  const share = card.outcome ? (card.outcome === "yes" ? 1 : 0) : card.p;
+  return head + `<div class="q${card.question.length > 90 ? " long" : ""}">${esc(card.question)}</div>
+<div class="row"><div class="big">${esc(card.outcome ? card.outcome.toUpperCase() : chance(card.p))}</div>
+<div class="label">${card.outcome ? "resolved" : "chance of YES"}</div></div>
+<div class="meter"><i style="width:${(share * 100).toFixed(1)}%"></i></div></body></html>`;
+}
+
+// What a market's (or the site's) picture should currently show; null if it has no public picture.
+async function cardFor(env, id) {
+  if (id === 0) return {card: {}, sig: "home-2"};
+  const mk = await publicMarket(env.DB, id);
+  if (!mk) return null;
+  const card = {question: mk.question, p: priceYes(mk.b, mk.q_yes, mk.q_no), outcome: mk.status === "resolved" ? mk.outcome : null};
+  return {card, sig: JSON.stringify([2, card.question, card.outcome || chance(card.p)])};
+}
+
+// Photographs the card with the hosted browser and keeps the picture. Throws if the browser
+// isn't available (not set up, or over the day's allowance).
+async function renderCard(env, id, want) {
+  if (!env.BROWSER) throw new Error("No browser binding.");
+  // The browser opens the card as a real page (/card/...) and waits for the network to go quiet,
+  // so the typeface has loaded before the photo. Local development hands it the HTML directly.
+  const what = env.DEV_EMAIL ? {html: cardHtml(want.card)} : {url: `${site(env)}/card/${id}`};
+  const res = await env.BROWSER.quickAction("screenshot", {
+    ...what, viewport: {width: 1200, height: 630}, gotoOptions: {waitUntil: "networkidle0"}});
+  if (!res.ok) throw new Error(`Browser answered ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const png = await res.arrayBuffer();
+  await env.DB.prepare("INSERT OR REPLACE INTO cards (id, sig, png, made) VALUES (?, ?, ?, ?)").bind(id, want.sig, png, now()).run();
+  return png;
+}
+
+// Draws a market's picture ahead of time, so it's ready when the link is first shared.
+async function prepareCard(env, id) {
+  const want = await cardFor(env, id);
+  if (want) await renderCard(env, id, want);
+}
+
+// The card as a page, for the hosted browser to photograph.
+async function cardPage(env, path) {
+  const m = path.match(/^\/card\/(\d{1,15})$/);
+  const want = m && await cardFor(env, Number(m[1]));
+  if (!want) return new Response("Not found", {status: 404});
+  return new Response(cardHtml(want.card), {headers: {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"}});
+}
+
+async function previewImage(env, path, exec) {
   const m = path.match(/^\/og\/m\/(\d{1,15})\.png$/);
-  let card = {};
-  if (m) {
-    const mk = await publicMarket(env.DB, Number(m[1]));
-    if (!mk) return new Response("Not found", {status: 404});
-    card = {question: mk.question, p: priceYes(mk.b, mk.q_yes, mk.q_no), outcome: mk.status === "resolved" ? mk.outcome : null};
-  } else if (path !== "/og/home.png") return new Response("Not found", {status: 404});
+  if (!m && path !== "/og/home.png") return new Response("Not found", {status: 404});
+  const id = m ? Number(m[1]) : 0;
+  const want = await cardFor(env, id);
+  if (!want) return new Response("Not found", {status: 404});
   // Prices move, so apps may keep a market's picture for five minutes only.
-  return new Response(await cardPng(card), {headers: {"Content-Type": "image/png", "Cache-Control": `public, max-age=${m ? 300 : 86400}`}});
+  const send = (png, age) => new Response(png, {headers: {"Content-Type": "image/png", "Cache-Control": `public, max-age=${age}`}});
+  const fresh = m ? 300 : 86400;
+  const kept = await env.DB.prepare("SELECT sig, png FROM cards WHERE id = ?").bind(id).first();
+  const quietly = p => p.catch(e => console.error("card:", e && e.message || e));
+  if (kept) {
+    // Out of date? Send the one we have straight away and redraw it for next time.
+    if (kept.sig !== want.sig && exec) exec.waitUntil(quietly(renderCard(env, id, want)));
+    return send(new Uint8Array(kept.png), kept.sig === want.sig ? fresh : 60);
+  }
+  try {
+    return send(await renderCard(env, id, want), fresh);
+  } catch (e) { // no browser right now: fall back to the plain hand-drawn picture, and don't keep it
+    console.error("card:", e && e.message || e);
+    return send(await cardPng(want.card), 60);
+  }
 }
 
 export default {
@@ -794,7 +878,8 @@ export default {
       catch (e) { return new Response("Sign-in is temporarily unavailable. Try again shortly.", {status: 503}); }
     }
     if (url.pathname === "/logout") return logout(env);
-    if (url.pathname.startsWith("/og/")) return previewImage(env, url.pathname);
+    if (url.pathname.startsWith("/og/")) return previewImage(env, url.pathname, exec);
+    if (url.pathname.startsWith("/card/")) return cardPage(env, url.pathname);
     if (url.pathname === "/" || /^\/(m|g|i)\/[a-z0-9]+$/.test(url.pathname)) return page(request, env, url);
     return env.ASSETS.fetch(request);
   },

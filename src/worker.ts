@@ -4,11 +4,10 @@
 // The first person to join becomes the admin, who resolves markets.
 
 import {cardPng, type Card} from "./card.ts";
+import {binaryOutcomes, MAX_OUTCOMES, prices, sharesForCredits, tradeCost, tradeLimits, type Outcome} from "../shared/lmsr.ts";
 
 const START_BALANCE = 1000;   // credits every new account gets
 const LIQUIDITY = 100;        // LMSR "b": higher = prices move less per credit
-const PRICE_FLOOR = 0.01;     // no trade can push the chance of YES below 1% or above 99%
-const EDGE = Math.log((1 - PRICE_FLOOR) / PRICE_FLOOR); // how far ahead one side's shares are at that limit, in units of b
 
 class ApiError extends Error {
   code: number;
@@ -16,8 +15,6 @@ class ApiError extends Error {
 }
 
 // ---- shapes -----------------------------------------------------------------------
-
-type Side = "yes" | "no";
 
 /** A row of `users`. */
 interface UserRow {
@@ -28,7 +25,8 @@ interface UserRow {
 /** A row of `markets`, plus what MARKET_SELECT joins on. */
 interface MarketRow {
   id: number; question: string; description: string; creator_id: number; b: number; q_yes: number; q_no: number;
-  status: "open" | "resolved"; outcome: Side | null; closes_at: number; created: number; resolved_at: number | null;
+  outcomes_json: string | null;
+  status: "open" | "resolved"; outcome: string | null; closes_at: number; created: number; resolved_at: number | null;
   version: number; group_id: number | null;
   creator: string; group_name: string | null; group_private: number | null; group_owner: number | null;
   volume: number; traders: number;
@@ -40,7 +38,6 @@ interface GroupRow {
   owner: string; members: number; markets: number; is_member: number;
 }
 
-interface Position { yes: number; no: number; }
 interface Ranked { id: number; name: string; balance: number; net_worth: number; }
 
 /** The parsed JSON body of a POST. Every field is checked before use. */
@@ -70,19 +67,16 @@ function account(ctx: Ctx): UserRow {
 
 // ---- market maker (LMSR) ----------------------------------------------------
 
-function lmsrCost(b: number, q1: number, q2: number): number {
-  const a = q1 / b, c = q2 / b, m = Math.max(a, c);
-  return b * (m + Math.log(Math.exp(a - m) + Math.exp(c - m)));
-}
-
-function priceYes(b: number, qYes: number, qNo: number): number {
-  const x = Math.max(-700, Math.min(700, (qNo - qYes) / b));
-  return 1 / (1 + Math.exp(x));
-}
-
-function sharesForCredits(b: number, qSide: number, qOther: number, credits: number): number {
-  const m = (lmsrCost(b, qSide, qOther) + credits) / b;
-  return b * (m + Math.log1p(-Math.exp(qOther / b - m))) - qSide;
+const options = (m: Pick<MarketRow, "outcomes_json" | "q_yes" | "q_no">): Outcome[] =>
+  m.outcomes_json ? JSON.parse(m.outcomes_json) as Outcome[] : binaryOutcomes(m.q_yes, m.q_no);
+const outcomeName = (m: MarketRow, id: string | null): string => options(m).find(o => o.id === id)?.name ?? "";
+const priceYes = (b: number, yes: number, no: number): number => prices(b, binaryOutcomes(yes, no))[0]!;
+type MarketPosition = {outcome_id: string; shares: number};
+function positionsFor(db: D1Database, market: MarketRow, uid: number) {
+  return market.outcomes_json
+    ? db.prepare("SELECT outcome_id, shares FROM outcome_positions WHERE market_id = ? AND user_id = ?").bind(market.id, uid)
+    : db.prepare(`SELECT 'yes' AS outcome_id, yes AS shares FROM positions WHERE market_id = ?1 AND user_id = ?2
+        UNION ALL SELECT 'no', no FROM positions WHERE market_id = ?1 AND user_id = ?2`).bind(market.id, uid);
 }
 
 // ---- helpers ------------------------------------------------------------------
@@ -190,13 +184,19 @@ async function identify(request: Request, env: Env, domain: string): Promise<str
 const userJson = (u: UserRow) => ({id: u.id, name: u.name, email: u.email, balance: u.balance, is_admin: !!u.is_admin,
                         notify: u.notify !== 0, anonymous_mode: u.anonymous_mode !== 0});
 
-const marketJson = (m: MarketRow) => ({
-  id: m.id, question: m.question, description: m.description, creator: m.creator,
-  status: m.status, outcome: m.outcome, closes_at: m.closes_at, created: m.created, b: m.b,
-  q_yes: m.q_yes, q_no: m.q_no, p_yes: priceYes(m.b, m.q_yes, m.q_no),
-  volume: m.volume, traders: m.traders,
-  group: m.group_id ? {id: m.group_id, name: m.group_name, is_private: !!m.group_private} : null,
-});
+function marketJson(m: MarketRow) {
+  const outcomes = options(m);
+  const values = prices(m.b, outcomes);
+  return {
+    id: m.id, question: m.question, description: m.description, creator: m.creator,
+    status: m.status, outcome: m.outcome, closes_at: m.closes_at, created: m.created, b: m.b,
+    type: m.outcomes_json ? "multi" : "binary",
+    outcomes: outcomes.map((o, i) => ({...o, price: values[i]!})),
+    q_yes: m.q_yes, q_no: m.q_no, p_yes: m.outcomes_json ? null : values[0],
+    volume: m.volume, traders: m.traders,
+    group: m.group_id ? {id: m.group_id, name: m.group_name, is_private: !!m.group_private} : null,
+  };
+}
 
 const MARKET_SELECT = `
 SELECT m.*, u.name AS creator,
@@ -287,27 +287,48 @@ async function listMarkets(ctx: Ctx) {
 async function marketDetail(ctx: Ctx, id: number) {
   const m = await getMarket(ctx.db, id, uidOf(ctx));
   const [hist, recent, pos] = await ctx.db.batch<Record<string, unknown>>([
-    ctx.db.prepare(`SELECT ts, p FROM (SELECT id, ts, p_yes_after AS p FROM trades WHERE market_id = ?
+    ctx.db.prepare(`SELECT ts, p, prices_json FROM (SELECT id, ts, p_yes_after AS p, prices_after_json AS prices_json FROM trades WHERE market_id = ?
                     ORDER BY id DESC LIMIT 1000) ORDER BY id`).bind(id), // the chart shows the latest 1,000 trades
     ctx.db.prepare(`SELECT CASE WHEN t.anonymous = 1 THEN NULL ELSE u.name END AS name,
                     t.anonymous, t.side, t.shares, t.credits, t.ts FROM trades t
                     JOIN users u ON u.id = t.user_id WHERE t.market_id = ? ORDER BY t.id DESC LIMIT 20`).bind(id),
-    ctx.db.prepare("SELECT yes, no FROM positions WHERE user_id = ? AND market_id = ?").bind(ctx.user ? ctx.user.id : -1, id),
+    positionsFor(ctx.db, m, uidOf(ctx)),
   ]);
+  const market = marketJson(m);
+  const held = Object.fromEntries(pos!.results.map(row => [String(row.outcome_id), Number(row.shares)]));
   return {
-    market: marketJson(m),
+    market,
     can_resolve: !!ctx.user && (!!ctx.user.is_admin || m.group_owner === ctx.user.id),
-    history: [{ts: m.created, p: 0.5}, ...hist!.results],
+    history: [
+      {ts: m.created, p: m.outcomes_json ? null : .5, prices: market.outcomes.map(() => 1 / market.outcomes.length)},
+      ...hist!.results.map(row => ({
+        ts: row.ts, p: m.outcomes_json ? null : row.p,
+        prices: typeof row.prices_json === "string" ? JSON.parse(row.prices_json) : [Number(row.p), 1 - Number(row.p)],
+      })),
+    ],
     trades: recent!.results,
-    position: pos!.results[0] || {yes: 0, no: 0},
+    position: {yes: 0, no: 0, ...held},
   };
 }
 
 async function createMarket(ctx: Ctx, data: Body) {
   const user = account(ctx);
-  const question = typeof data.question === "string" ? data.question.trim() : "";
-  if (!question) throw new ApiError(400, "Question is required.");
-  const description = textField(data, "description", 0, 2000, "Resolution criteria");
+  const question = textField(data, "question", 1, 300, "Question");
+  if (data.type !== undefined && data.type !== "binary" && data.type !== "multi") throw new ApiError(400, "Bad market type.");
+  const multi = data.type === "multi";
+  const description = textField(data, "description", multi ? 1 : 0, 2000, "Resolution criteria");
+  let choices: Outcome[] | null = null;
+  if (multi) {
+    if (!Array.isArray(data.outcomes) || data.outcomes.length < 3 || data.outcomes.length > MAX_OUTCOMES) {
+      throw new ApiError(400, `Choose 3–${MAX_OUTCOMES} outcomes.`);
+    }
+    choices = data.outcomes.map((value: unknown, i) => ({
+      id: `o${i + 1}`, name: textField({value}, "value", 1, 60, "Outcome name"), quantity: 0,
+    }));
+    if (new Set(choices.map(o => o.name.normalize("NFKC").toLowerCase())).size !== choices.length) {
+      throw new ApiError(400, "Outcome names must be distinct.");
+    }
+  }
   const closesAt = numberField(data, "closes_at", "Closing time");
   if (closesAt <= now()) throw new ApiError(400, "Closing time must be in the future.");
   if (closesAt > now() + 10 * 365 * 86400) throw new ApiError(400, "Closing time is too far away.");
@@ -319,8 +340,8 @@ async function createMarket(ctx: Ctx, data: Body) {
     if (!member) throw new ApiError(403, "Join that group before adding a market to it.");
   }
   const res = await ctx.db.prepare(
-    "INSERT INTO markets (question, description, creator_id, b, closes_at, created, group_id) VALUES (?, ?, ?, ?, ?, ?, ?)")
-    .bind(question, description, user.id, LIQUIDITY, closesAt, now(), groupId).run();
+    "INSERT INTO markets (question, description, creator_id, b, closes_at, created, group_id, outcomes_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    .bind(question, description, user.id, LIQUIDITY, closesAt, now(), groupId, choices ? JSON.stringify(choices) : null).run();
   ctx.later(notifyNewMarket(ctx.env, ctx.db, res.meta.last_row_id));
   if (!ctx.env.DEV_EMAIL) ctx.later(prepareCard(ctx.env, res.meta.last_row_id)); // not in local development: it starts a browser
   return {id: res.meta.last_row_id};
@@ -331,67 +352,72 @@ async function trade(ctx: Ctx, id: number, data: Body) {
   if (data.anonymous !== undefined && typeof data.anonymous !== "boolean") throw new ApiError(400, "Bad anonymity setting.");
   const anonymous = data.anonymous ?? !!account(ctx).anonymous_mode;
   const side = data.side, action = data.action;
-  if ((side !== "yes" && side !== "no") || (action !== "buy" && action !== "sell")) throw new ApiError(400, "Bad trade.");
+  if (typeof side !== "string" || (action !== "buy" && action !== "sell")) throw new ApiError(400, "Bad trade.");
   const amount = numberField(data, "amount", action === "buy" ? "Amount" : "Shares");
 
   return withRetry(async () => {
     const m = await getMarket(db, id, uid);
     if (m.status !== "open") throw new ApiError(400, "This market is resolved.");
     if (m.closes_at <= now()) throw new ApiError(400, "Trading has closed on this market.");
-    const [userRow, pos] = await db.batch<{balance: number} & Position>([
-      db.prepare("SELECT balance FROM users WHERE id = ?").bind(uid),
-      db.prepare("SELECT yes, no FROM positions WHERE user_id = ? AND market_id = ?").bind(uid, id),
+    const outcomes = options(m), index = outcomes.findIndex(o => o.id === side);
+    const choice = outcomes[index];
+    if (!choice) throw new ApiError(400, "Unknown outcome.");
+    const values = prices(m.b, outcomes), price = values[index]!;
+    const limits = tradeLimits(m.b, values, index);
+    const [userRow, pos] = await db.batch<{balance: number} & MarketPosition>([
+      db.prepare("SELECT balance FROM users WHERE id = ?").bind(uid), positionsFor(db, m, uid),
     ]);
-    const balance = userRow?.results[0]?.balance ?? 0;
-    const held = pos?.results[0]?.[side] ?? 0;
-    let [qSide, qOther] = side === "yes" ? [m.q_yes, m.q_no] : [m.q_no, m.q_yes];
+    const balance = userRow!.results[0]?.balance ?? 0;
+    const held = pos!.results.find(row => row.outcome_id === side)?.shares ?? 0;
 
-    let deltaShares: number, deltaBalance: number;
+    let shares: number, credits: number;
     if (action === "buy") {
       if (amount < 1) throw new ApiError(400, "Minimum buy is 1 credit.");
       if (amount > balance + 1e-9) throw new ApiError(400, "You don't have that many credits.");
-      // Markets are thin, so one person could otherwise slam a price to 0% or 100% with a single buy.
-      // A buy that is too big fills as far as the 99% line; the rest of the credits stay with the buyer.
-      const fits = lmsrCost(m.b, qOther + EDGE * m.b, qOther) - lmsrCost(m.b, qSide, qOther);
-      if (fits < 0.01) throw new ApiError(400, `${side.toUpperCase()} is already at 99%, so there's nothing left to buy.`);
-      const credits = Math.min(amount, balance, fits);
-      deltaShares = sharesForCredits(m.b, qSide, qOther, credits);
-      deltaBalance = -credits;
+      if (limits.buyCredits < .01) throw new ApiError(400, "This outcome is at the market's price limit.");
+      credits = Math.min(amount, balance, limits.buyCredits);
+      shares = sharesForCredits(m.b, price, credits);
     } else {
-      if (amount < 0.01) throw new ApiError(400, "Enter how many shares to sell (at least 0.01).");
-      if (amount > held + 1e-6) throw new ApiError(400, `You only hold ${held.toFixed(2)} ${side.toUpperCase()} shares.`);
-      // The same 1%-99% limit as buying: selling one side pushes the other side's price up.
-      const other = side === "yes" ? "NO" : "YES";
-      const fits = qSide - (qOther - EDGE * m.b);
-      if (fits < 0.01) throw new ApiError(400, `${other} is already at 99%, so ${side.toUpperCase()} can't be sold right now.`);
-      const shares = Math.min(amount, held, fits);
-      deltaBalance = lmsrCost(m.b, qSide, qOther) - lmsrCost(m.b, qSide - shares, qOther);
-      deltaShares = -shares;
+      if (amount < .01) throw new ApiError(400, "Enter how many shares to sell (at least 0.01).");
+      if (amount > held + 1e-6) throw new ApiError(400, `You only hold ${held.toFixed(2)} ${choice.name} shares.`);
+      if (limits.sellShares < .01) throw new ApiError(400, "This outcome is at the market's price limit.");
+      shares = -Math.min(amount, held, limits.sellShares);
+      credits = tradeCost(m.b, price, shares);
     }
-    qSide += deltaShares;
-    const [qYes, qNo] = side === "yes" ? [qSide, qOther] : [qOther, qSide];
-    const pAfter = priceYes(m.b, qYes, qNo);
-
-    // One atomic batch: it all applies, or (stale market / not enough funds) none of it does.
-    await db.batch([
-      guard(db, id, m.version),
-      db.prepare("UPDATE markets SET q_yes = ?, q_no = ?, version = version + 1 WHERE id = ?").bind(qYes, qNo, id),
-      db.prepare("UPDATE users SET balance = balance + ? WHERE id = ?").bind(deltaBalance, uid),
+    choice.quantity += shares;
+    const after = prices(m.b, outcomes);
+    const pYes = m.outcomes_json ? null : after[0]!;
+    // Both layouts use the same market version and balance guard.
+    const positionWrites = m.outcomes_json ? [
+      db.prepare(`INSERT INTO outcome_positions (user_id, market_id, outcome_id, shares)
+        VALUES (?, ?, ?, MAX(0, ?)) ON CONFLICT(user_id, market_id, outcome_id)
+        DO UPDATE SET shares = shares + ?`).bind(uid, id, side, shares, shares),
+      db.prepare("UPDATE markets SET outcomes_json = ?, version = version + 1 WHERE id = ?").bind(JSON.stringify(outcomes), id),
+    ] : [
       db.prepare("INSERT OR IGNORE INTO positions (user_id, market_id) VALUES (?, ?)").bind(uid, id),
-      db.prepare(`UPDATE positions SET ${side} = ${side} + ? WHERE user_id = ? AND market_id = ?`).bind(deltaShares, uid, id),
-      db.prepare("INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts, anonymous) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-        .bind(uid, id, side, deltaShares, -deltaBalance, pAfter, now(), Number(anonymous)),
+      db.prepare(`UPDATE positions SET ${side === "yes" ? "yes" : "no"} = ${side === "yes" ? "yes" : "no"} + ?
+        WHERE user_id = ? AND market_id = ?`).bind(shares, uid, id),
+      db.prepare("UPDATE markets SET q_yes = ?, q_no = ?, version = version + 1 WHERE id = ?")
+        .bind(outcomes[0]!.quantity, outcomes[1]!.quantity, id),
+    ];
+    const [, balanceWrite] = await db.batch<{balance: number}>([
+      guard(db, id, m.version),
+      db.prepare("UPDATE users SET balance = balance - ? WHERE id = ? RETURNING balance").bind(credits, uid),
+      ...positionWrites,
+      db.prepare(`INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts, anonymous, prices_after_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .bind(uid, id, side, shares, credits, pYes ?? 0, now(), Number(anonymous), m.outcomes_json ? JSON.stringify(after) : null),
     ]);
-    return {shares: deltaShares, credits: -deltaBalance, p_yes: pAfter,
-            unspent: action === "buy" ? Math.max(0, amount + deltaBalance) : 0,
-            unsold: action === "sell" ? Math.max(0, amount + deltaShares) : 0};
+    return {shares, credits, balance: balanceWrite!.results[0]!.balance, p_yes: pYes, prices: after,
+      unspent: action === "buy" ? Math.max(0, amount - credits) : 0,
+      unsold: action === "sell" ? Math.max(0, amount + shares) : 0};
   });
 }
 
 async function resolve(ctx: Ctx, id: number, data: Body) {
   const {db} = ctx, user = account(ctx);
   const outcome = data.outcome;
-  if (outcome !== "yes" && outcome !== "no") throw new ApiError(400, "Outcome must be yes or no.");
+  if (typeof outcome !== "string") throw new ApiError(400, "Choose a winning outcome.");
   return withRetry(async () => {
     const m = await getMarket(db, id, user.id);
     // The admin resolves campus-wide markets; a group's owner can also resolve that group's markets.
@@ -399,12 +425,18 @@ async function resolve(ctx: Ctx, id: number, data: Body) {
       throw new ApiError(403, m.group_id ? "Only the group's owner or the admin can resolve this." : "Only the admin can resolve markets.");
     }
     if (m.status !== "open") throw new ApiError(400, "Already resolved.");
+    if (!options(m).some(o => o.id === outcome)) throw new ApiError(400, "Unknown outcome.");
+    const payout = m.outcomes_json
+      ? db.prepare(`UPDATE users SET balance = balance + (SELECT shares FROM outcome_positions p
+          WHERE p.user_id = users.id AND p.market_id = ?1 AND p.outcome_id = ?2)
+        WHERE id IN (SELECT user_id FROM outcome_positions WHERE market_id = ?1 AND outcome_id = ?2)`).bind(id, outcome)
+      : db.prepare(`UPDATE users SET balance = balance + (SELECT ${outcome === "yes" ? "yes" : "no"}
+          FROM positions p WHERE p.user_id = users.id AND p.market_id = ?1)
+        WHERE id IN (SELECT user_id FROM positions WHERE market_id = ?1)`).bind(id);
     // Each winning share pays 1 credit; losing shares pay nothing.
     await db.batch([
       guard(db, id, m.version),
-      db.prepare(`UPDATE users SET balance = balance + (
-                    SELECT ${outcome} FROM positions p WHERE p.user_id = users.id AND p.market_id = ?)
-                  WHERE id IN (SELECT user_id FROM positions WHERE market_id = ?)`).bind(id, id),
+      payout,
       db.prepare("UPDATE markets SET status = 'resolved', outcome = ?, resolved_at = ?, version = version + 1 WHERE id = ?")
         .bind(outcome, now(), id),
     ]);
@@ -413,36 +445,40 @@ async function resolve(ctx: Ctx, id: number, data: Body) {
   });
 }
 
-async function portfolio(ctx: Ctx) {
-  type Held = Position & Pick<MarketRow, "id" | "question" | "status" | "outcome" | "b" | "q_yes" | "q_no">;
-  const {results} = await ctx.db.prepare(
-    `SELECT p.yes, p.no, m.id, m.question, m.status, m.outcome, m.b, m.q_yes, m.q_no
-     FROM positions p JOIN markets m ON m.id = p.market_id
-     WHERE p.user_id = ? AND (p.yes > 0.005 OR p.no > 0.005) ORDER BY m.status, m.id DESC`).bind(account(ctx).id).all<Held>();
-  return {positions: results.map(r => {
-    const p = priceYes(r.b, r.q_yes, r.q_no);
-    const value = r.status === "open" || !r.outcome ? r.yes * p + r.no * (1 - p) : r[r.outcome];
-    return {market_id: r.id, question: r.question, status: r.status, outcome: r.outcome,
-            yes: r.yes, no: r.no, p_yes: p, value};
-  })};
+const POSITION_SELECT = `SELECT p.user_id, p.market_id, 'yes' AS outcome_id, p.yes AS shares FROM positions p WHERE p.yes > 0
+  UNION ALL SELECT p.user_id, p.market_id, 'no', p.no FROM positions p WHERE p.no > 0
+  UNION ALL SELECT user_id, market_id, outcome_id, shares FROM outcome_positions WHERE shares > 0`;
+type Held = MarketPosition & Pick<MarketRow, "id" | "question" | "status" | "outcome" | "b" | "q_yes" | "q_no" | "outcomes_json">
+  & {user_id: number};
+
+function valuePosition(row: Held) {
+  const choices = options(row);
+  const index = choices.findIndex(o => o.id === row.outcome_id);
+  const price = prices(row.b, choices)[index]!;
+  return {market_id: row.id, question: row.question, status: row.status, outcome: row.outcome,
+    outcome_id: row.outcome_id, outcome_name: choices[index]!.name, shares: row.shares, price,
+    value: row.shares * (row.status === "open" ? price : Number(row.outcome === row.outcome_id)),
+    yes: row.outcome_id === "yes" ? row.shares : 0, no: row.outcome_id === "no" ? row.shares : 0,
+    p_yes: row.outcomes_json ? null : priceYes(row.b, row.q_yes, row.q_no)};
 }
 
-// Everyone ranked by cash plus open positions at current prices.
+async function portfolio(ctx: Ctx) {
+  const {results} = await ctx.db.prepare(`SELECT p.*, m.id, m.question, m.status, m.outcome, m.b, m.q_yes, m.q_no, m.outcomes_json
+    FROM (${POSITION_SELECT}) p JOIN markets m ON m.id = p.market_id
+    WHERE p.user_id = ? ORDER BY m.status, m.id DESC, p.outcome_id`).bind(account(ctx).id).all<Held>();
+  return {positions: results.map(valuePosition)};
+}
+
 async function ranking(db: D1Database, includeAnonymous = false): Promise<Ranked[]> {
-  type Row = Position & {user_id: number; b: number; q_yes: number; q_no: number; id: number; name: string; balance: number};
-  const [pos, users] = await db.batch<Row>([
-    db.prepare(`SELECT p.user_id, p.yes, p.no, m.b, m.q_yes, m.q_no FROM positions p
-                JOIN markets m ON m.id = p.market_id WHERE m.status = 'open'`),
+  const [pos, users] = await db.batch<Held & Ranked>([
+    db.prepare(`SELECT p.*, m.id, m.status, m.b, m.q_yes, m.q_no, m.outcomes_json
+       FROM (${POSITION_SELECT}) p JOIN markets m ON m.id = p.market_id WHERE m.status = 'open'`),
     db.prepare("SELECT id, name, balance FROM users WHERE anonymous_mode = 0 OR ?").bind(Number(includeAnonymous)),
   ]);
-  const holdings: Record<number, number> = {};
-  for (const r of pos!.results) {
-    const p = priceYes(r.b, r.q_yes, r.q_no);
-    holdings[r.user_id] = (holdings[r.user_id] || 0) + r.yes * p + r.no * (1 - p);
-  }
-  const board = users!.results.map(r => ({id: r.id, name: r.name, balance: r.balance,
-                                         net_worth: r.balance + (holdings[r.id] || 0)}));
-  return board.sort((a, b) => b.net_worth - a.net_worth);
+  const holdings = new Map<number, number>();
+  for (const row of pos!.results) holdings.set(row.user_id, (holdings.get(row.user_id) ?? 0) + valuePosition(row).value);
+  return users!.results.map(r => ({id: r.id, name: r.name, balance: r.balance,
+    net_worth: r.balance + (holdings.get(r.id) ?? 0)})).sort((a, b) => b.net_worth - a.net_worth);
 }
 
 async function leaderboard(ctx: Ctx) {
@@ -508,7 +544,7 @@ async function notifyNewMarket(env: Env, db: D1Database, id: number): Promise<vo
     : `SELECT u.email, u.unsub_token FROM users u
        WHERE ?1 IS NULL AND u.notify = 1 AND u.unsub_token IS NOT NULL AND u.id != ?2`)
     .bind(m.group_id, m.creator_id).all<{email: string; unsub_token: string}>();
-  const lines = [`${m.creator} opened a new market${m.group_id ? ` in ${m.group_name}` : ""}. It starts at 50% and trading closes ${dateText(m.closes_at)}.`];
+  const lines = [`${m.creator} opened a new market${m.group_id ? ` in ${m.group_name}` : ""}. Trading closes ${dateText(m.closes_at)}.`];
   if (m.description) lines.push(oneLine(m.description).slice(0, 300));
   const out = await sendEmails(env, results.map(u => ({
     to: u.email, token: u.unsub_token, subject: `New market: ${m.question}`,
@@ -522,19 +558,18 @@ async function notifyResolved(env: Env, db: D1Database, id: number): Promise<voi
   const m = await db.prepare(MARKET_SELECT + " WHERE m.id = ?").bind(id).first<MarketRow>();
   if (!m || m.status !== "resolved" || !m.outcome) return;
   const outcome = m.outcome;
-  const {results} = await db.prepare(
-    `SELECT u.email, u.unsub_token, p.yes, p.no FROM positions p JOIN users u ON u.id = p.user_id
-     WHERE p.market_id = ? AND (p.yes > 0.005 OR p.no > 0.005) AND u.notify = 1 AND u.unsub_token IS NOT NULL`)
-    .bind(id).all<Position & {email: string; unsub_token: string}>();
-  const OUT = outcome.toUpperCase();
-  const out = await sendEmails(env, results.map(u => {
-    const paid = Math.round(u[outcome]);
-    const held = [u.yes > 0.005 && `${Math.round(u.yes)} YES`, u.no > 0.005 && `${Math.round(u.no)} NO`].filter(Boolean).join(" and ");
-    return {to: u.email, token: u.unsub_token, subject: `Resolved ${OUT}: ${m.question}`,
-      heading: `Resolved ${OUT}: ${m.question}`,
-      lines: [`You held ${held} shares. ` + (paid > 0 ? `You were paid ${paid.toLocaleString("en-US")} credits.` : "They paid nothing this time.")],
-      link: `${site(env)}/m/${id}`, linkText: "See the market"};
-  }));
+  const {results} = await db.prepare(`SELECT u.email, u.unsub_token,
+      SUM(CASE WHEN p.outcome_id = ?1 THEN p.shares ELSE 0 END) AS paid
+    FROM (${POSITION_SELECT}) p JOIN users u ON u.id = p.user_id
+    WHERE p.market_id = ?2 AND u.notify = 1 AND u.unsub_token IS NOT NULL GROUP BY u.id`)
+    .bind(outcome, id).all<{email: string; unsub_token: string; paid: number}>();
+  const winner = outcomeName(m, outcome);
+  const out = await sendEmails(env, results.map(u => ({
+    to: u.email, token: u.unsub_token, subject: `Resolved ${winner}: ${m.question}`,
+    heading: `Resolved ${winner}: ${m.question}`,
+    lines: [`Your payout was ${u.paid.toLocaleString("en-US", {maximumFractionDigits: 2})} credits.`],
+    link: `${site(env)}/m/${id}`, linkText: "See the market",
+  })));
   if (out.error) console.error("resolution email:", out.error);
 }
 
@@ -833,7 +868,7 @@ async function previewFor(env: Env, path: string): Promise<Preview | null> {
   if (m && m[1] === "m") {
     const mk = await publicMarket(env.DB, Number(m[2]));
     if (!mk) return null;
-    const odds = mk.status === "resolved" ? `Resolved ${(mk.outcome ?? "").toUpperCase()}` : `${chance(priceYes(mk.b, mk.q_yes, mk.q_no))} chance of YES`;
+    const odds = mk.status === "resolved" ? `Resolved ${outcomeName(mk, mk.outcome)}` : mk.outcomes_json ? `${options(mk).length} outcomes` : `${chance(priceYes(mk.b, mk.q_yes, mk.q_no))} chance of YES`;
     const when = mk.status === "resolved" ? "" : ` · ${deadlineText(mk)}`;
     return {title: mk.question, description: `${odds}${when} · ${mk.traders} trader${mk.traders === 1 ? "" : "s"} · Cauldet, the CMU prediction market`,
             image: `/og/m/${mk.id}.png`};
@@ -914,8 +949,10 @@ async function cardFor(env: Env, id: number): Promise<Wanted | null> {
   const mk = await publicMarket(env.DB, id);
   if (!mk) return null;
   const p = priceYes(mk.b, mk.q_yes, mk.q_no);
-  const card: Card = {question: mk.question, p, outcome: mk.status === "resolved" ? mk.outcome : null, when: deadlineText(mk)};
-  return {card, sig: JSON.stringify([3, card.question, card.outcome || chance(p), card.when])};
+  const card: Card = mk.outcomes_json ? {question: mk.question, when: mk.status === "resolved"
+    ? `Winner: ${outcomeName(mk, mk.outcome)}` : `${options(mk).length} outcomes · ${deadlineText(mk)}`}
+    : {question: mk.question, p, outcome: mk.outcome === "yes" || mk.outcome === "no" ? mk.outcome : null, when: deadlineText(mk)};
+  return {card, sig: JSON.stringify([3, card.question, card.outcome || (card.p == null ? null : chance(p)), card.when])};
 }
 
 // Photographs the card with the hosted browser and keeps the picture. Throws if the browser

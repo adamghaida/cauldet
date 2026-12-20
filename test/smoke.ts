@@ -138,6 +138,40 @@ async function run(): Promise<void> {
   r = await call(null, "/leaderboard"); check("no emails on public pages", !JSON.stringify(r.data).includes("@"), r);
   r = await call("bob", "/settings", {notify: false}); check("emails can be switched off", r.status === 200 && r.data.user.notify === false, r);
 
+  // --- mutually exclusive outcomes share one LMSR and one settlement
+  const question = "Who wins the tournament?";
+  const create = {question, description: "Official final result.", closes_at: closes, type: "multi"};
+  r = await call("ada", "/markets", {...create, outcomes: ["A", "a", "C"]});
+  check("duplicate outcome names refused", r.status === 400, r);
+  r = await call("ada", "/markets", {...create, outcomes: ["A", "B", "C", "D"]});
+  check("multi-outcome market created", r.status === 200, r);
+  const multi = "/markets/" + r.data.id;
+  r = await call(null, multi);
+  check("four equal prices initially", r.data.market.p_yes === null && r.data.market.outcomes.length === 4
+    && r.data.market.outcomes.every((o: {price: number}) => near(o.price, .25)), r);
+  r = await call("cy", multi + "/trade", {side: "yes", action: "buy", amount: 10});
+  check("binary outcome refused on multi market", r.status === 400, r);
+  const a = await call("cy", multi + "/trade", {side: "o1", action: "buy", amount: 100});
+  const b = await call("cy", multi + "/trade", {side: "o2", action: "buy", amount: 50});
+  check("prices normalize across outcomes", a.status === 200 && b.status === 200 &&
+    near(b.data.prices.reduce((sum: number, price: number) => sum + price, 0), 1), b);
+  r = await call("cy", multi + "/trade", {side: "o1", action: "sell", amount: a.data.shares / 2});
+  check("partial sale settles immediately", r.status === 200 && near(r.data.shares, -a.data.shares / 2) && r.data.credits < 0, r);
+  r = await call("cy", multi);
+  check("positions and price history retain distinct outcomes",
+    near(r.data.position.o1, a.data.shares / 2) && near(r.data.position.o2, b.data.shares)
+    && r.data.history.at(-1).prices.length === 4, r);
+  const cyBefore = (await call("cy", "/me")).data.user.balance;
+  const settlements = await Promise.all([call("ada", multi + "/resolve", {outcome: "o2"}), call("ada", multi + "/resolve", {outcome: "o1"})]);
+  check("concurrent settlement applies exactly once", settlements.filter(s => s.status === 200).length === 1, settlements);
+  r = await call("cy", "/me");
+  check("only winning outcome paid", near(r.data.user.balance, cyBefore + (settlements[0]!.status === 200 ? b.data.shares : a.data.shares / 2)), r);
+  const oversized = await call("ada", "/markets", {...create, outcomes: ["A", "B", "C", "D"]});
+  const bobAvailable = (await call("bob", "/me")).data.user.balance;
+  r = await call("bob", `/markets/${oversized.data.id}/trade`, {side: "o4", action: "buy", amount: Math.min(bobAvailable, 999)});
+  check("large multi outcome buy protects the least probable outcomes", r.status === 200
+    && near(r.data.prices[3], .97) && near(Math.min(...r.data.prices), .01) && r.data.unspent > 0, r);
+
   // --- pages
   let page = await fetch(BASE + "/m/1").then(x => x.text());
   check("market page carries its own preview title", page.includes('property="og:title" content="Rain tomorrow?"'), page.slice(0, 600));

@@ -120,3 +120,13 @@ An explicit trade override takes precedence, and previous executions keep their
 recorded visibility. The public feed shows the trade size, time and outcome,
 so observers may correlate public activity with other information. Cauldet
 retains internal ownership and the trader's private access to their positions.
+
+## Multiple outcomes
+
+A multi-outcome market offers 3–12 named, mutually exclusive outcomes in a
+single LMSR. Buying or selling an outcome changes every marginal price.
+A price floor of 1% applies to each outcome, and amounts past that limit
+stay with the trader. The winning outcome pays one credit per share.
+Published choices and their IDs are immutable. Binary markets keep their
+original storage and price bounds. A resting order book and market void
+payouts are outside the current LMSR rules.

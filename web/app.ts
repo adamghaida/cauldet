@@ -1,18 +1,20 @@
 // The page's script: routing, views and the trade panel. Built into public/app.js (see `npm run build`).
 
 // ---- what the API sends back (see src/worker.ts) ----
-type Side = "yes" | "no";
+import {MAX_OUTCOMES, sharesForCredits, tradeCost, tradeLimits, type Outcome} from "../shared/lmsr";
+type ListedOutcome = Outcome & {price: number};
 interface User { id: number; name: string; email: string; balance: number; is_admin: boolean; notify: boolean; anonymous_mode: boolean; }
 interface GroupRef { id: number; name: string; is_private: boolean; }
 interface Market {
-  id: number; question: string; description: string; creator: string; status: "open" | "resolved"; outcome: Side | null;
-  closes_at: number; created: number; b: number; q_yes: number; q_no: number; p_yes: number; volume: number; traders: number;
+  id: number; question: string; description: string; creator: string; status: "open" | "resolved"; outcome: string | null;
+  closes_at: number; created: number; b: number; outcomes: ListedOutcome[]; type: "binary" | "multi"; volume: number; traders: number;
   group: GroupRef | null;
 }
-interface PricePoint { ts: number; p: number; }
-interface Trade { name: string | null; side: Side; shares: number; credits: number; ts: number; }
-interface Position { yes: number; no: number; }
-interface Holding extends Position { market_id: number; question: string; status: "open" | "resolved"; outcome: Side | null; p_yes: number; value: number; }
+interface PricePoint { ts: number; prices: number[]; }
+interface Trade { name: string | null; side: string; shares: number; credits: number; ts: number; }
+type Position = Record<string, number>;
+interface Holding { market_id: number; question: string; status: "open" | "resolved"; outcome_id: string;
+  outcome_name: string; shares: number; price: number; value: number; }
 interface Ranked { id: number; name: string; balance: number; net_worth: number; }
 interface Group {
   id: number; name: string; description: string; is_private: boolean; owner: string; members: number; markets: number;
@@ -83,11 +85,7 @@ const pct = (p: number): string => (p < 0.01 ? "<1" : p > 0.99 ? ">99" : Math.ro
 const when = (ts: number): string => new Date(ts * 1000).toLocaleDateString(undefined, {month: "short", day: "numeric", year: "numeric"});
 const isClosed = (m: Market): boolean => m.status === "open" && m.closes_at * 1000 <= Date.now();
 
-// ---- LMSR, mirrored from the server for trade previews ----
-function cost(b: number, q1: number, q2: number): number { const a = q1 / b, c = q2 / b, m = Math.max(a, c); return b * (m + Math.log(Math.exp(a - m) + Math.exp(c - m))); }
-function sharesFor(b: number, qSide: number, qOther: number, credits: number): number { const m = (cost(b, qSide, qOther) + credits) / b; return b * (m + Math.log1p(-Math.exp(qOther / b - m))) - qSide; }
-
-const OUTCOME = (m: {outcome: Side | null}): string => (m.outcome ?? "").toUpperCase();
+const OUTCOME = (m: Market, id = m.outcome): string => m.outcomes.find(o => o.id === id)?.name ?? "";
 
 function statusTag(m: Market): HTMLElement | null {
   if (m.status === "resolved") return h("span", {class: "tag " + m.outcome}, "Resolved " + OUTCOME(m));
@@ -150,9 +148,10 @@ function segmented(label: string, labels: string[], change: (index: number) => v
 function marketCard(m: Market, inGroup = false): HTMLElement {
   return h("a", {href: "#/m/" + m.id, class: "card mkt"},
     h("div", {class: "q"}, m.question),
-    h("div", {class: "row"},
-      h("div", {class: "pct"}, pct(m.p_yes), h("small", null, "YES")), h("span", {class: "tag no"}, pct(1 - m.p_yes) + " NO"), statusTag(m)),
-    h("div", {class: "meter"}, h("i", {style: "width:" + m.p_yes * 100 + "%"})),
+    h("div", {class: "row"}, statusTag(m),
+      m.status !== "resolved" && m.outcomes.slice(0, 3).map(o =>
+        h("span", {class: "tag " + o.id}, o.name + " " + pct(o.price))),
+      m.status !== "resolved" && m.outcomes.length > 3 && h("span", {class: "meta"}, "+" + (m.outcomes.length - 3) + " outcomes")),
     h("div", {class: "meta"}, (m.group && !inGroup ? m.group.name + " · " : "") +
       cr(m.volume) + " cr volume · " + m.traders + " trader" + (m.traders === 1 ? "" : "s") +
       (m.status === "open" ? " · closes " + when(m.closes_at) : "")));
@@ -203,16 +202,17 @@ async function marketsView(): Promise<HTMLElement> {
     list);
 }
 
-function chart(history: PricePoint[]): SVGElement {
+function chart(history: PricePoint[], index: number, name: string): SVGElement {
   const W = 620, H = 200, L = 34, R = 8, T = 10, B = 22;
-  const first = history[0] ?? {ts: Date.now() / 1000, p: 0.5};
-  const last = {ts: Date.now() / 1000, p: (history[history.length - 1] ?? first).p};
-  const pts = history.concat([last]);
+  const points = history.map(point => ({ts: point.ts, p: point.prices[index]!}));
+  const first = points[0]!;
+  const last = {ts: Date.now() / 1000, p: points.at(-1)!.p};
+  const pts = points.concat([last]);
   const t0 = first.ts, span = Math.max(1, last.ts - t0);
   const x = (ts: number) => L + (ts - t0) / span * (W - L - R), y = (p: number) => T + (1 - p) * (H - T - B);
   let d = "M" + x(first.ts) + " " + y(first.p);
   for (const pt of pts.slice(1)) d += " H" + x(pt.ts) + " V" + y(pt.p);
-  const svg = svgEl("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%", role: "img", "aria-label": "YES price over time"});
+  const svg = svgEl("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%", role: "img", "aria-label": name + " price over time"});
   for (const g of [0, 0.25, 0.5, 0.75, 1]) {
     svg.append(svgEl("line", {x1: L, x2: W - R, y1: y(g), y2: y(g), stroke: "var(--line)", "stroke-dasharray": g === 0.5 ? "" : "3 4"}));
     svg.append(svgEl("text", {x: L - 6, y: y(g) + 4, "text-anchor": "end"}, g * 100 + "%"));
@@ -229,14 +229,33 @@ async function marketView(id: string): Promise<HTMLElement> {
     market: Market; history: PricePoint[]; trades: Trade[]; position: Position; can_resolve: boolean}>("/markets/" + id);
   document.title = m.question + " · Cauldet";
   const tradable = m.status === "open" && !isClosed(m);
-  const state: {action: "buy" | "sell"; side: Side} = {action: "buy", side: "yes"};
+  const state: {action: "buy" | "sell"; index: number} = {action: "buy", index: 0};
+  const values = m.outcomes.map(o => o.price);
+  const graph = h("div");
+  function drawChart() {
+    const outcome = m.outcomes[state.index]!;
+    graph.replaceChildren(h("div", {class: "head"},
+      h("div", {class: "pct"}, pct(outcome.price), h("small", null, outcome.name)), statusTag(m)),
+      chart(history, state.index, outcome.name));
+  }
+  drawChart();
+  const selector = m.outcomes.length <= 3
+    ? segmented("Market outcome", m.outcomes.map(o => o.name + " " + pct(o.price)), selectOutcome)
+    : field("Market outcome", h("select", {onchange: e => selectOutcome((e.target as HTMLSelectElement).selectedIndex)},
+      m.outcomes.map(o => h("option", null, o.name + " " + pct(o.price)))));
+  function selectOutcome(index: number) {
+    state.index = index;
+    drawChart();
+    drawPanel();
+  }
+  let submitting = false;
   let anonymous = user?.anonymous_mode ?? false;
   const controls = h("div");
   const actions = segmented("Trade action", ["Buy", "Sell"], index => {
     state.action = index === 0 ? "buy" : "sell";
     drawPanel();
   });
-  const panel = h("div", {class: "card"}, tradable && user && actions, controls);
+  const panel = h("div", {class: "card"}, tradable && user && actions, selector, controls);
 
   function drawPanel(): void {
     if (!tradable) {
@@ -252,58 +271,60 @@ async function marketView(id: string): Promise<HTMLElement> {
       return;
     }
     const me = user;
-    const held = position[state.side];
+    const outcome = m.outcomes[state.index]!;
+    const held = position[outcome.id] ?? 0;
+    const {buyCredits: fits, sellShares: room} = tradeLimits(m.b, values, state.index);
     const input = h("input", {type: "number", min: "0", step: "any", inputmode: "decimal",
       placeholder: state.action === "buy" ? "Credits to spend" : "Shares to sell"});
     const preview = h("div", {class: "preview", role: "status"}), err = h("div", {class: "err", role: "status"});
-    const go = h("button", {class: "primary", style: "width:100%"}, state.action === "buy" ? "Buy " : "Sell ", state.side.toUpperCase());
-    const [qs, qo] = state.side === "yes" ? [m.q_yes, m.q_no] : [m.q_no, m.q_yes];
-    // The most a buy can spend before this side hits 99%; a bigger buy fills that far (the server does the same).
-    const fits = cost(m.b, qo + Math.log(99) * m.b, qo) - cost(m.b, qs, qo);
+    const go = h("button", {class: "primary", style: "width:100%"}, state.action === "buy" ? "Buy " : "Sell ", outcome.name);
     const update = () => {
       const v = parseFloat(input.value);
       err.textContent = "";
+      go.disabled = submitting || !Number.isFinite(v) || (state.action === "buy" ? v < 1 || v > me.balance || fits < .01
+        : v < .01 || v > held + 1e-6 || room < .01);
       if (!(v > 0)) { preview.replaceChildren(); return; }
       if (state.action === "buy") {
-        if (fits < 0.01) { preview.replaceChildren(state.side.toUpperCase() + " is already at 99%, so there's nothing left to buy."); return; }
-        const spend = Math.min(v, fits), s = sharesFor(m.b, qs, qo, spend);
+        if (fits < 0.01) { preview.replaceChildren(outcome.name + " is at the market price limit."); return; }
+        const spend = Math.min(v, fits), s = sharesForCredits(m.b, outcome.price, spend);
         preview.replaceChildren(
-          ...(spend < v ? ["Only ", h("b", null, cr(spend) + " cr"), " fits before " + state.side.toUpperCase() + " hits 99%; the rest stays in your balance. "] : []),
+          ...(spend < v ? ["Only ", h("b", null, cr(spend) + " cr"), " fits before " + outcome.name + " reaches the price limit. "] : []),
           "You get ", h("b", null, sh(s) + " shares"), " at an average of " + (spend / s).toFixed(2) +
-          " cr. Pays ", h("b", null, cr(s) + " cr"), " if " + state.side.toUpperCase() + ".");
+          " cr. Pays ", h("b", null, cr(s) + " cr"), " if " + outcome.name + ".");
       } else {
-        const other = state.side === "yes" ? "NO" : "YES";
-        const room = qs - (qo - Math.log(99) * m.b); // shares that can be sold before the other side hits 99%
-        if (room < 0.01) { preview.replaceChildren(other + " is already at 99%, so " + state.side.toUpperCase() + " can't be sold right now."); return; }
+        if (room < .01) { preview.replaceChildren(outcome.name + " is at the market price limit."); return; }
         const s = Math.min(v, held, room);
-        const got = cost(m.b, qs, qo) - cost(m.b, qs - s, qo);
+        const got = -tradeCost(m.b, outcome.price, -s);
         preview.replaceChildren(
-          ...(s < Math.min(v, held) ? ["Only ", h("b", null, sh(s) + " shares"), " can be sold before " + other + " hits 99%; you keep the rest. "] : []),
+          ...(s < Math.min(v, held) ? ["Only ", h("b", null, sh(s) + " shares"), " can be sold before the price limit. "] : []),
           "You receive ", h("b", null, sh(got) + " cr"), " for " + sh(s) + " shares.");
       }
     };
     input.addEventListener("input", update);
-    const set = (patch: Partial<typeof state>) => { Object.assign(state, patch); drawPanel(); };
     const submit = async () => {
-      if (go.disabled) return;
-      go.disabled = true;
+      if (submitting || go.disabled) return;
+      submitting = go.disabled = true;
       try {
-        await api(`/markets/${id}/trade`, {side: state.side, action: state.action, amount: parseFloat(input.value), anonymous});
-        user = (await api<{user: User | null}>("/me")).user;
-        render();
-      } catch (e) { err.textContent = messageOf(e); go.disabled = false; }
+        const fill = await api<{shares: number; credits: number; balance: number}>(`/markets/${id}/trade`,
+          {side: outcome.id, action: state.action, amount: parseFloat(input.value), anonymous});
+        if (user) user.balance = fill.balance;
+        byId("feedback").textContent = `${fill.shares > 0 ? "Bought" : "Sold"} ${sh(Math.abs(fill.shares))} ${outcome.name} shares for ${sh(Math.abs(fill.credits))} cr.`;
+        if (location.hash === "#/m/" + id) void render();
+      } catch (e) {
+        submitting = false;
+        update();
+        err.textContent = messageOf(e);
+      }
     };
     go.addEventListener("click", submit);
     input.addEventListener("keydown", e => { if (e.key === "Enter") submit(); });
+    update();
     controls.replaceChildren(
-      h("div", {class: "seg"},
-        h("button", {class: "yes" + (state.side === "yes" ? " on" : ""), onclick: () => set({side: "yes"})}, "YES " + Math.round(m.p_yes * 100) + "%"),
-        h("button", {class: "no" + (state.side === "no" ? " on" : ""), onclick: () => set({side: "no"})}, "NO " + Math.round((1 - m.p_yes) * 100) + "%")),
       field(state.action === "buy" ? "Credits to spend" : "Shares to sell", input),
       h("div", {class: "hint"}, state.action === "buy"
         ? ["Balance: " + cr(me.balance) + " cr. ", fits >= 1 && me.balance >= 1 && h("button", {class: "link",
             onclick: () => { input.value = String(Math.floor(Math.min(me.balance, fits) * 100) / 100); update(); }}, "Max")]
-        : ["You hold " + sh(held) + " " + state.side.toUpperCase() + " shares. ",
+        : ["You hold " + sh(held) + " " + outcome.name + " shares. ",
            held > 0 && h("button", {class: "link", onclick: () => { input.value = String(held); update(); }}, "Sell all")]),
       preview, h("label", {class: "check"}, h("input", {type: "checkbox", checked: anonymous,
         onchange: e => { anonymous = (e.target as HTMLInputElement).checked; }}), "Trade anonymously"), go, err);
@@ -313,16 +334,16 @@ async function marketView(id: string): Promise<HTMLElement> {
   const resolveCard = can_resolve && m.status === "open" && h("div", {class: "card"},
     h("h2", null, "Resolve"),
     h("p", {class: "meta", style: "margin-top:0"}, "Pays out every winning share and ends trading. This can't be undone."),
-    h("div", {class: "seg", style: "margin:0"}, (["yes", "no"] as Side[]).map(o =>
+    h("div", {class: "seg", style: "margin:0"}, m.outcomes.map(o =>
       h("button", {onclick: async () => {
-        if (!confirm("Resolve this market " + o.toUpperCase() + "?")) return;
-        try { await api(`/markets/${id}/resolve`, {outcome: o}); user = (await api<{user: User | null}>("/me")).user; render(); }
+        if (!confirm("Resolve this market " + o.name + "?")) return;
+        try { await api(`/markets/${id}/resolve`, {outcome: o.id}); user = (await api<{user: User | null}>("/me")).user; render(); }
         catch (e) { alert(messageOf(e)); }
-      }}, "Resolve " + o.toUpperCase()))));
+      }}, "Resolve " + o.name))));
 
   const shareUrl = location.origin + "/m/" + m.id;
   const share: HTMLButtonElement = h("button", {class: "link", onclick: async () => {
-    const line = m.status === "resolved" ? "Resolved " + OUTCOME(m) : pct(m.p_yes) + " chance of YES";
+    const line = m.status === "resolved" ? "Resolved " + OUTCOME(m) : m.type === "binary" ? pct(m.outcomes[0]!.price) + " chance of Yes" : m.outcomes.length + " outcomes";
     try {
       if (typeof navigator.share === "function") await navigator.share({title: m.question, text: m.question + " (" + line + ")", url: shareUrl});
       else { await navigator.clipboard.writeText(shareUrl); share.textContent = "Link copied"; setTimeout(() => share.textContent = "Share", 2000); }
@@ -335,23 +356,20 @@ async function marketView(id: string): Promise<HTMLElement> {
       (m.status === "open" ? (isClosed(m) ? "closed " : "closes ") + when(m.closes_at) : "resolved"), " · ", share),
     h("div", {class: "two detail"},
       h("div", {class: "stack"},
-        h("div", {class: "card"},
-          h("div", {class: "pctrow", style: "display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:10px"},
-            h("div", {class: "pct"}, pct(m.p_yes), h("small", null, "chance of YES")), statusTag(m)),
-          chart(history)),
+        h("div", {class: "card market-chart"}, graph),
         m.description && h("div", {class: "card"}, h("h2", null, "Resolution criteria"), h("div", {class: "desc"}, m.description)),
         h("div", {class: "card"}, h("h2", null, "Recent trades"),
           trades.length ? h("table", null, trades.map(t => h("tr", null,
             h("td", null, t.name ?? "Anonymous"),
-            h("td", null, t.shares > 0 ? "bought " : "sold ", h("span", {class: "tag " + t.side}, t.side.toUpperCase())),
+            h("td", null, t.shares > 0 ? "bought " : "sold ", h("span", {class: "tag " + t.side}, OUTCOME(m, t.side))),
             h("td", {class: "num"}, sh(Math.abs(t.shares)) + " sh"),
             h("td", {class: "num"}, cr(Math.abs(t.credits)) + " cr"))))
-          : h("div", {class: "meta"}, "No trades yet. The price starts at 50%."))),
+          : h("div", {class: "meta"}, "No trades yet."))),
       h("div", {class: "stack"},
         panel,
-        (position.yes > 0.005 || position.no > 0.005) && h("div", {class: "card"}, h("h2", null, "Your position"),
-          position.yes > 0.005 && h("div", null, h("span", {class: "tag yes"}, "YES"), " " + sh(position.yes) + " shares"),
-          position.no > 0.005 && h("div", {style: "margin-top:6px"}, h("span", {class: "tag no"}, "NO"), " " + sh(position.no) + " shares")),
+        m.outcomes.some(o => (position[o.id] ?? 0) > .005) && h("div", {class: "card"}, h("h2", null, "Your positions"),
+          m.outcomes.filter(o => (position[o.id] ?? 0) > .005).map(o =>
+            h("div", null, h("span", {class: "tag " + o.id}, o.name), " " + sh(position[o.id]!) + " shares"))),
         resolveCard)));
 }
 
@@ -385,23 +403,51 @@ async function newMarketView(groupId?: string): Promise<HTMLElement> {
   const mine = (await api<{groups: Group[]}>("/groups")).groups.filter(g => g.is_member);
   const where = h("select", null, h("option", {value: ""}, "Everyone (campus-wide)"),
     mine.map(g => h("option", {value: g.id, selected: String(g.id) === groupId}, g.name + (g.is_private ? " (private)" : ""))));
-  const q = h("input", {type: "text", placeholder: "Will the dining hall reopen before spring break?"});
+  const q = h("input", {type: "text", required: true, maxlength: 300, placeholder: "Will the dining hall reopen before spring break?"});
   const d = h("textarea", {rows: "4", maxlength: "2000", placeholder: "Exactly what counts as YES, and what source settles it."});
   const def = new Date(Date.now() + 14 * 864e5 - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
   const c = h("input", {type: "datetime-local", value: def});
+  const type = h("select", null, h("option", {value: "binary"}, "Binary · Yes or No"),
+    h("option", {value: "multi"}, "Multiple outcomes"));
+  const choices = h("fieldset", {class: "choices", hidden: true, disabled: true});
+  const names = ["", "", ""];
+  function drawChoices() {
+    const edit = (i: number, target: number) => {
+      if (target < 0 || target >= names.length) return;
+      [names[i], names[target]] = [names[target]!, names[i]!];
+      drawChoices();
+      choices.querySelectorAll("input")[target]?.focus();
+    };
+    choices.replaceChildren(h("legend", null, "Outcomes"), ...names.map((name, i) => h("div", {class: "choice"},
+      h("input", {type: "text", maxlength: 60, required: true, value: name, "aria-label": "Outcome " + (i + 1),
+        oninput: e => { names[i] = (e.target as HTMLInputElement).value; }}),
+      h("button", {type: "button", disabled: i === 0, onclick: () => edit(i, i - 1), "aria-label": "Move outcome " + (i + 1) + " up"}, "↑"),
+      h("button", {type: "button", disabled: i === names.length - 1, onclick: () => edit(i, i + 1), "aria-label": "Move outcome " + (i + 1) + " down"}, "↓"),
+      h("button", {type: "button", disabled: names.length <= 3, onclick: () => {
+        names.splice(i, 1); drawChoices(); choices.querySelectorAll("input")[Math.min(i, names.length - 1)]?.focus();
+      }, "aria-label": "Remove outcome " + (i + 1)}, "×"))),
+      h("button", {type: "button", disabled: names.length >= MAX_OUTCOMES, onclick: () => {
+        names.push(""); drawChoices(); choices.querySelectorAll("input")[names.length - 1]?.focus();
+      }}, "Add outcome"));
+  }
+  drawChoices();
+  type.addEventListener("change", () => {
+    d.required = type.value === "multi";
+    choices.hidden = choices.disabled = !d.required;
+  });
   const err = h("div", {class: "err"});
   return h("div", {class: "wide"},
     h("h1", null, "New market"),
-    h("p", {class: "sub"}, "Ask a yes/no question with a clear answer by a clear date. The admin resolves it; in a group, the group's owner can too."),
+    h("p", {class: "sub"}, "Set a closing time and explain how one winning outcome will be determined."),
     h("form", {class: "card", onsubmit: async e => {
       e.preventDefault();
       try {
         const {id} = await api<{id: number}>("/markets", {question: q.value, description: d.value, closes_at: new Date(c.value).getTime() / 1000,
-          group_id: where.value ? Number(where.value) : null});
+          group_id: where.value ? Number(where.value) : null, type: type.value, outcomes: type.value === "multi" ? names : undefined});
         location.hash = "#/m/" + id;
       } catch (ex) { err.textContent = messageOf(ex); }
     }},
-      field("Question", q), field("Resolution criteria", d), field("Trading closes", c),
+      field("Question", q), field("Market type", type), choices, field("Resolution criteria", d), field("Trading closes", c),
       mine.length ? field("Who it's for", where, "Markets in a private group are visible to its members only.") : null,
       h("button", {class: "primary"}, "Create market"), err));
 }
@@ -421,9 +467,8 @@ async function portfolioView(): Promise<HTMLElement> {
         h("tr", null, h("th", null, "Market"), h("th", null, "Holding"), h("th", {class: "num"}, "Chance"), h("th", {class: "num"}, "Value")),
         open.map(p => h("tr", null,
           h("td", null, h("a", {href: "#/m/" + p.market_id, style: "font-weight:600"}, p.question)),
-          h("td", null, p.yes > 0.005 && [h("span", {class: "tag yes"}, "YES"), " " + sh(p.yes) + " "],
-            p.no > 0.005 && [h("span", {class: "tag no"}, "NO"), " " + sh(p.no)]),
-          h("td", {class: "num"}, pct(p.p_yes)), h("td", {class: "num"}, cr(p.value) + " cr"))))
+          h("td", null, h("span", {class: "tag " + p.outcome_id}, p.outcome_name), " " + sh(p.shares)),
+          h("td", {class: "num"}, pct(p.price)), h("td", {class: "num"}, cr(p.value) + " cr"))))
       : h("div", {class: "empty"}, "No open positions. Pick a market and make a call.")));
 }
 
@@ -618,6 +663,7 @@ document.querySelector(".skip")?.addEventListener("click", event => {
   byId("app").focus();
 });
 window.addEventListener("hashchange", () => {
+  byId("feedback").textContent = "";
   byId("app").replaceChildren(h("p", {class: "empty", role: "status"}, "Loading…"));
   void render().then(() => { byId("app").focus({preventScroll: true}); window.scrollTo(0, 0); });
 });

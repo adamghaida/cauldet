@@ -154,3 +154,19 @@ details, activity, link previews and exports are members-only. Public rankings
 exclude the value and cash effects of restricted markets. A former member
 keeps access to their own financial information with restricted market and
 outcome labels removed.
+
+## Portfolio analytics
+
+Portfolio value is available credits plus holdings marked at current LMSR
+prices. Average acquisition cost is maintained separately for each outcome.
+Sales realize proceeds minus the average cost of the shares sold. Settlement
+realizes the payout minus the remaining cost. There are no fees or reserved
+credits. Returns are relative to the starting credit grant. A discrepancy from
+the reconstructed trading ledger is shown as other credits.
+
+The Worker processes newly recorded executions into a per-account cost-basis
+checkpoint when the portfolio is loaded. The first load replays existing
+trades. A portfolio visit records the latest observed snapshot for that UTC day.
+Charts show recorded dates only and keep gaps where nobody visited. Historical
+holdings allocation and pre-rollout marks are unavailable. The history table
+shows the 50 most recent trades and settlements.

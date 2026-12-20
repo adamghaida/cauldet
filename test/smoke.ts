@@ -246,6 +246,34 @@ async function run(): Promise<void> {
   await call("bob", protectedGroup + "/settings", {mode: "public"});
   check("owner can remove passphrase by switching to open membership", (await call("cy", protectedGroup + "/join", {})).status === 200);
 
+  // --- weighted average basis, realized settlement and actual snapshot history
+  await call("analyst", "/join", {name: "Analyst"});
+  const analyticsMarket = await call("ada", "/markets", {question: "Portfolio test?", description: "", closes_at: closes});
+  const analyticsPath = "/markets/" + analyticsMarket.data.id;
+  const initial = await call("analyst", "/portfolio");
+  check("new portfolio starts with 1,000 and one real mark", initial.data.value === 1000 &&
+    initial.data.pnl === 0 && initial.data.history.length === 1, initial);
+  const buy1 = await call("analyst", analyticsPath + "/trade", {action: "buy", amount: 20, side: "yes"});
+  const buy2 = await call("analyst", analyticsPath + "/trade", {action: "buy", amount: 30, side: "yes"});
+  const shares = (buy1.data.shares + buy2.data.shares) / 2;
+  const sale = await call("analyst", analyticsPath + "/trade", {action: "sell", amount: shares, side: "yes"});
+  const proceeds = -sale.data.credits;
+  const holdings = shares * sale.data.p_yes;
+  r = await call("analyst", "/portfolio");
+  check("sales realize weighted average cost", r.status === 200 && near(r.data.realized, proceeds - 25), r);
+  check("unrealized marks and totals preserve full balance", near(r.data.holdings, holdings)
+    && near(r.data.unrealized, holdings - 25) && near(r.data.value, 950 + proceeds + holdings)
+    && near(r.data.pnl, r.data.value - 1000), r);
+  check("same-day portfolio observation updates existing point", r.data.history.length === 1 && near(r.data.history[0].value, r.data.value), r);
+  const secondRead = await call("analyst", "/portfolio");
+  check("repeated read does not replay executions", near(secondRead.data.pnl, r.data.pnl), secondRead);
+  await call("ada", analyticsPath + "/resolve", {outcome: "yes"});
+  r = await call("analyst", "/portfolio");
+  check("settlement realizes remaining cost without counting payout twice", near(r.data.realized, proceeds + shares - 50)
+    && near(r.data.unrealized, 0) && near(r.data.holdings, 0) && near(r.data.value, r.data.balance)
+    && r.data.transactions.some((t: {event: string; credits: number}) => t.event === "Settlement" && near(t.credits, shares)), r);
+  check("portfolio analytics are account-only", (await call(null, "/portfolio")).status === 401);
+
   // --- pages
   let page = await fetch(BASE + "/m/1").then(x => x.text());
   check("market page carries its own preview title", page.includes('property="og:title" content="Rain tomorrow?"'), page.slice(0, 600));

@@ -3,6 +3,7 @@
 // guards: it makes each visitor prove they own a CMU email. There are no passwords here.
 // The first person to join becomes the admin, who resolves markets.
 
+import {applyExecutions, positionKey, type Basis, type Execution} from "./portfolio.ts";
 import {cardPng, type Card} from "./card.ts";
 import {binaryOutcomes, MAX_OUTCOMES, prices, sharesForCredits, tradeCost, tradeLimits, type Outcome} from "../shared/lmsr.ts";
 
@@ -489,17 +490,73 @@ function valuePosition(row: Held) {
     p_yes: row.outcomes_json ? null : priceYes(row.b, row.q_yes, row.q_no)};
 }
 
+type PortfolioSnapshot = {ts: number; value: number; pnl: number};
 async function portfolio(ctx: Ctx) {
-  const uid = account(ctx).id;
-  const {results} = await ctx.db.prepare(`SELECT p.*, m.id, m.question, m.status, m.outcome, m.b, m.q_yes, m.q_no, m.outcomes_json,
-      ${VISIBLE} AS visible
-    FROM (${POSITION_SELECT}) p JOIN markets m ON m.id = p.market_id LEFT JOIN groups g ON g.id = m.group_id
-    WHERE p.user_id = ? ORDER BY m.status, m.id DESC, p.outcome_id`).bind(uid, uid).all<Held & {visible: number}>();
-  return {positions: results.map(row => {
+  const uid = account(ctx).id, db = ctx.db;
+  const [cash, positions, checkpoint, executions, recent, saved] = await db.batch<
+    Held & Execution & PortfolioSnapshot & {balance: number; visible: number; last_trade: number;
+    realized_sales: number; positions_json: string; label: string | null; outcome_name: string | null; event: string}
+  >([
+    db.prepare("SELECT balance FROM users WHERE id = ?").bind(uid),
+    db.prepare(`SELECT p.*, m.id, m.question, m.status, m.outcome, m.b, m.q_yes, m.q_no, m.outcomes_json,
+        ${VISIBLE} AS visible
+      FROM (${POSITION_SELECT}) p JOIN markets m ON m.id = p.market_id LEFT JOIN groups g ON g.id = m.group_id
+      WHERE p.user_id = ? ORDER BY m.status, m.id DESC, p.outcome_id`).bind(uid, uid),
+    db.prepare("SELECT * FROM portfolio_basis WHERE user_id = ?").bind(uid),
+    db.prepare(`SELECT id, market_id, side, shares, credits FROM trades WHERE user_id = ?1
+      AND id > COALESCE((SELECT last_trade FROM portfolio_basis WHERE user_id = ?1), 0) ORDER BY id`).bind(uid),
+    db.prepare(`SELECT * FROM (
+      SELECT t.ts, CASE WHEN t.shares > 0 THEN 'Buy' ELSE 'Sell' END AS event, t.shares, -t.credits AS credits,
+        CASE WHEN ${VISIBLE} THEN m.question END AS label,
+        CASE WHEN ${VISIBLE} THEN CASE WHEN m.outcomes_json IS NULL THEN t.side
+          ELSE (SELECT json_extract(value, '$.name') FROM json_each(m.outcomes_json) WHERE json_extract(value, '$.id') = t.side)
+        END END AS outcome_name
+      FROM trades t JOIN markets m ON m.id = t.market_id LEFT JOIN groups g ON g.id = m.group_id WHERE t.user_id = ?
+      UNION ALL
+      SELECT m.resolved_at, 'Settlement', NULL, SUM(CASE WHEN p.outcome_id = m.outcome THEN p.shares ELSE 0 END),
+        CASE WHEN ${VISIBLE} THEN m.question END, NULL
+      FROM (${POSITION_SELECT}) p JOIN markets m ON m.id = p.market_id LEFT JOIN groups g ON g.id = m.group_id
+      WHERE p.user_id = ? AND m.status = 'resolved' GROUP BY m.id
+      ) ORDER BY ts DESC LIMIT 50`).bind(uid, uid, uid, uid, uid),
+    db.prepare("SELECT ts, value, pnl FROM portfolio_snapshots WHERE user_id = ? ORDER BY day").bind(uid),
+  ]);
+  const ts = now();
+  const old = checkpoint!.results[0];
+  const basis = applyExecutions(old ? {
+    lastTrade: old.last_trade, realizedSales: old.realized_sales,
+    positions: JSON.parse(old.positions_json) as Basis["positions"],
+  } : {lastTrade: 0, realizedSales: 0, positions: {}}, executions!.results);
+
+  let realized = basis.realizedSales, unrealized = 0, holdings = 0;
+  const valued = positions!.results.map(row => {
     const position = valuePosition(row);
-    return row.visible ? position : {...position, market_id: null, question: "Restricted market",
+    const cost = basis.positions[positionKey(row.id, row.outcome_id)]?.cost ?? 0;
+    if (row.status === "resolved") realized += position.value - cost;
+    else {
+      holdings += position.value;
+      unrealized += position.value - cost;
+    }
+    const data = {...position, cost, pnl: position.value - cost};
+    return row.visible ? data : {...data, market_id: null, question: "Restricted market",
       outcome_name: "Restricted outcome", outcome_id: "", outcome: null};
-  })};
+  });
+  const balance = cash!.results[0]!.balance, value = balance + holdings, pnl = realized + unrealized;
+  const snapshot = {ts, value, pnl};
+  const day = Math.floor(ts / 86400);
+  const writes = [db.prepare(`INSERT INTO portfolio_snapshots (user_id, day, ts, value, pnl) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(user_id, day) DO UPDATE SET ts = excluded.ts, value = excluded.value, pnl = excluded.pnl
+    WHERE excluded.ts >= portfolio_snapshots.ts`).bind(uid, day, ts, value, pnl)];
+  if (!old || executions!.results.length) writes.push(db.prepare(`INSERT INTO portfolio_basis
+    (user_id, last_trade, realized_sales, positions_json) VALUES (?, ?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET last_trade = excluded.last_trade, realized_sales = excluded.realized_sales,
+    positions_json = excluded.positions_json WHERE excluded.last_trade > portfolio_basis.last_trade`)
+    .bind(uid, basis.lastTrade, basis.realizedSales, JSON.stringify(basis.positions)));
+  await db.batch(writes);
+
+  return {positions: valued, balance, holdings, value, realized, unrealized, pnl,
+    return_percent: 100 * pnl / START_BALANCE, starting_credit: START_BALANCE,
+    other_credits: value - START_BALANCE - pnl, transactions: recent!.results,
+    history: [...saved!.results.filter(point => Math.floor(point.ts / 86400) !== day), snapshot]};
 }
 
 async function ranking(db: D1Database, includeAnonymous = false): Promise<Ranked[]> {

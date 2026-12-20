@@ -14,7 +14,7 @@ interface PricePoint { ts: number; prices: number[]; }
 interface Trade { name: string | null; side: string; shares: number; credits: number; ts: number; }
 type Position = Record<string, number>;
 interface Holding { market_id: number | null; question: string; status: "open" | "resolved"; outcome_id: string;
-  outcome_name: string; shares: number; price: number; value: number; }
+  outcome_name: string; shares: number; price: number; value: number; cost: number; pnl: number; }
 interface Ranked { id: number; name: string; balance: number; net_worth: number; }
 type GroupMode = "public" | "private" | "invite" | "passcode";
 const GROUP_MODES: Record<GroupMode, string> = {
@@ -480,24 +480,136 @@ async function newMarketView(groupId?: string): Promise<HTMLElement> {
       h("button", {class: "primary"}, "Create market"), err));
 }
 
+const amountText = (value: number): string => sh(value) + " cr";
+const signedCredits = (value: number): string => (value > .005 ? "+" : "") + amountText(Math.abs(value) < .005 ? 0 : value);
+const pnlClass = (value: number) => value > .005 ? "up" : value < -.005 ? "down" : "";
+
+type Snapshot = {ts: number; value: number; pnl: number};
+function performanceChart(points: Snapshot[], metric: "value" | "pnl"): HTMLElement {
+  const money = (value: number) => metric === "pnl" ? signedCredits(value) : amountText(value);
+  if (points.length < 2) return h("p", {class: "meta"},
+    "Only one snapshot is available in this range. History grows as you revisit your portfolio.");
+  const first = points[0]!, last = points.at(-1)!;
+  const change = last[metric] - first[metric];
+  const domain = points.map(p => p[metric]);
+  const min = Math.min(...domain), max = Math.max(...domain);
+  const span = Math.max(1, max - min), lower = min - span * .1, upper = max + span * .1;
+  const x = (ts: number) => 63 + (ts - first.ts) / (last.ts - first.ts) * 529;
+  const y = (v: number) => 172 - (v - lower) / (upper - lower) * 154;
+  const svg = svgEl("svg", {viewBox: "0 0 612 200", width: "100%", role: "img",
+    "aria-label": (metric === "value" ? "Portfolio value" : "Profit and loss") + " history"});
+  for (const tick of [lower, (upper + lower) / 2, upper]) {
+    svg.append(svgEl("line", {x1: 63, x2: 592, y1: y(tick), y2: y(tick), stroke: "var(--line)"}),
+      svgEl("text", {x: 55, y: y(tick) + 4, "text-anchor": "end"}, sh(tick)));
+  }
+  svg.append(svgEl("polyline", {points: points.map(p => `${x(p.ts)},${y(p[metric])}`).join(" "),
+    fill: "none", stroke: "var(--accent)", "stroke-width": 2, "stroke-linejoin": "round"}),
+    svgEl("text", {x: 63, y: 193}, when(first.ts)),
+    svgEl("text", {x: 592, y: 193, "text-anchor": "end"}, when(last.ts)));
+  const marker = svgEl("circle", {cx: x(last.ts), cy: y(last[metric]), r: 4, fill: "var(--accent)"});
+  svg.append(marker);
+  const details = h("div", {class: "meta"});
+  function select(index: number) {
+    const point = points[index]!;
+    const timestamp = new Date(point.ts * 1000).toLocaleString();
+    marker.setAttribute("cx", String(x(point.ts)));
+    marker.setAttribute("cy", String(y(point[metric])));
+    details.textContent = timestamp + " · " + money(point[metric]);
+    slider.value = String(index);
+    slider.setAttribute("aria-valuetext", details.textContent);
+  }
+  const slider = h("input", {type: "range", min: 0, max: points.length - 1, step: 1, "aria-label": "Explore portfolio snapshots",
+    oninput: e => select(Number((e.currentTarget as HTMLInputElement).value))});
+  select(points.length - 1);
+  svg.addEventListener("pointermove", e => {
+    const rect = svg.getBoundingClientRect();
+    const ts = first.ts + (((e.clientX - rect.left) / rect.width * 612) - 63) / 529 * (last.ts - first.ts);
+    let index = points.findIndex(p => p.ts >= ts);
+    if (index < 0) index = points.length - 1;
+    if (index > 0 && ts - points[index - 1]!.ts < points[index]!.ts - ts) index--;
+    select(index);
+  });
+  const percent = metric === "value" && first.value > 0 ? ` · ${(change / first.value * 100).toFixed(2)}%` : "";
+  return h("div", null, h("p", {class: pnlClass(change)}, signedCredits(change) + percent), svg, slider, details);
+}
+
+function allocation(positions: Holding[], total: number): HTMLElement {
+  if (total <= 0) return h("p", {class: "meta"}, "No open holdings to allocate.");
+  let start = 0;
+  const segments = positions.filter(position => position.value > 0).map((position, index) => {
+    const share = 100 * position.value / total;
+    const color = `hsl(${((position.market_id ?? index) * 137 + position.outcome_id.length * 17
+      + (position.outcome_id.charCodeAt(position.outcome_id.length - 1) || 0) * 43) % 360} 47% 42%)`;
+    const stop = `${color} ${start}% ${start + share}%`;
+    start += share;
+    return {position, color, stop, share};
+  });
+  const center = h("div", {class: "donut-center"}, amountText(total));
+  const detail = h("p", {class: "meta allocation-detail", role: "status"}, "Select a holding to inspect its value.");
+  return h("div", {class: "allocation"},
+    h("div", {class: "donut", style: "background:conic-gradient(" + segments.map(s => s.stop).join(",") + ")", "aria-hidden": "true"}, center),
+    detail,
+    h("ul", {class: "allocation-legend"}, segments.map(({position, color, share}) =>
+      h("li", null, h("button", {type: "button", onclick: () => {
+        center.textContent = amountText(position.value);
+        detail.textContent = position.question + " · " + position.outcome_name + " · " + amountText(position.value) + " · " + share.toFixed(2) + "%";
+      }}, h("span", {class: "swatch", style: "background:" + color, "aria-hidden": "true"}),
+      h("span", null, position.question + " · " + position.outcome_name), h("span", null, share.toFixed(1) + "%"))))));
+}
+
 async function portfolioView(): Promise<HTMLElement> {
   if (!user) { location.replace(signInHref()); return h("div"); }
-  const {positions} = await api<{positions: Holding[]}>("/portfolio");
-  const open = positions.filter(p => p.status === "open");
-  const holdings = open.reduce((s, p) => s + p.value, 0);
-  const stat = (label: string, v: number) => h("div", {class: "card"}, h("div", {class: "meta"}, label), h("div", {class: "pct"}, cr(v) + " cr"));
-  return h("div", null,
-    h("h1", {style: "margin-bottom:24px"}, "Portfolio"),
-    h("div", {class: "stats"},
-      stat("Cash", user.balance), stat("Open positions", holdings), stat("Net worth", user.balance + holdings)),
-    h("div", {class: "card"},
+  const portfolio = await api<{positions: Holding[]; balance: number; holdings: number; value: number;
+    realized: number; unrealized: number; pnl: number; return_percent: number; other_credits: number; history: Snapshot[];
+    transactions: {label: string | null; outcome_name: string | null; event: string; shares: number | null; credits: number; ts: number}[];
+  }>("/portfolio");
+  const open = portfolio.positions.filter(p => p.status === "open");
+  const stat = (label: string, v: number, signed = false) => h("div", {class: "card"},
+    h("div", {class: "meta"}, label), h("div", {class: "pct " + (signed ? pnlClass(v) : "")}, signed ? signedCredits(v) : amountText(v)));
+  const graph = h("div");
+  const ranges = [1, 7, 30, 70, Infinity];
+  let range = 0;
+  let metric: "value" | "pnl" = "value";
+  const update = () => {
+    const end = portfolio.history.at(-1)!.ts;
+    graph.replaceChildren(performanceChart(portfolio.history.filter(p => p.ts >= end - ranges[range]! * 86400), metric));
+  };
+  update();
+  return h("div", {class: "stack"},
+    h("div", null, h("h1", null, "Portfolio"), h("p", {class: pnlClass(portfolio.pnl)},
+      "All-time P&L " + signedCredits(portfolio.pnl) + " · " + portfolio.return_percent.toFixed(2) + "%")),
+    h("div", {class: "stats"}, stat("Portfolio value", portfolio.value), stat("Available balance", portfolio.balance),
+      stat("Holdings value", portfolio.holdings), stat("Realized P&L", portfolio.realized, true),
+      stat("Unrealized P&L", portfolio.unrealized, true),
+      Math.abs(portfolio.other_credits) > .005 && stat("Other credits", portfolio.other_credits, true)),
+    h("div", {class: "two"},
+      h("section", {class: "card"},
+        h("h2", null, "Performance"),
+        h("div", {class: "filters"},
+          segmented("Performance range", ["1D", "1W", "1M", "10W", "All time"], index => { range = index; update(); }),
+          segmented("Performance metric", ["Value", "P&L"], index => { metric = index === 0 ? "value" : "pnl"; update(); })),
+        graph),
+      h("section", {class: "card"}, h("h2", null, "Holdings allocation"), allocation(open, portfolio.holdings))),
+    h("section", {class: "card"}, h("h2", null, "Open positions"),
       open.length ? h("table", null,
-        h("tr", null, h("th", null, "Market"), h("th", null, "Holding"), h("th", {class: "num"}, "Chance"), h("th", {class: "num"}, "Value")),
+        h("tr", null, h("th", null, "Market / outcome"), h("th", {class: "num"}, "Shares"),
+          h("th", {class: "num"}, "Value"), h("th", {class: "num"}, "P&L")),
         open.map(p => h("tr", null,
-          h("td", null, p.market_id ? h("a", {href: "#/m/" + p.market_id}, p.question) : p.question),
-          h("td", null, h("span", {class: "tag " + p.outcome_id}, p.outcome_name), " " + sh(p.shares)),
-          h("td", {class: "num"}, pct(p.price)), h("td", {class: "num"}, cr(p.value) + " cr"))))
-      : h("div", {class: "empty"}, "No open positions. Pick a market and make a call.")));
+          h("td", null, p.market_id ? h("a", {href: "#/m/" + p.market_id}, p.question) : p.question,
+            h("div", {class: "meta"}, p.outcome_name + " · " + pct(p.price))),
+          h("td", {class: "num"}, sh(p.shares)), h("td", {class: "num"}, amountText(p.value)),
+          h("td", {class: "num " + pnlClass(p.pnl)}, signedCredits(p.pnl)))))
+      : h("p", {class: "meta"}, "No open positions.")),
+    h("section", {class: "card"}, h("h2", null, "Open orders"),
+      h("p", {class: "meta"}, "Trades execute immediately. Cauldet holds no open orders or reserved funds.")),
+    h("section", {class: "card"}, h("h2", null, "Recent transactions"),
+      portfolio.transactions.length ? h("table", null,
+        h("tr", null, h("th", null, "Transaction"), h("th", {class: "num"}, "Date"), h("th", {class: "num"}, "Credits")),
+        portfolio.transactions.map(t => h("tr", null,
+          h("td", null, t.event + (t.shares === null ? "" : " " + sh(Math.abs(t.shares)) + " shares"),
+            h("div", {class: "meta"}, (t.label ?? "Restricted market") + (t.outcome_name ? " · " + t.outcome_name : ""))),
+          h("td", {class: "num"}, when(t.ts)), h("td", {class: "num " + pnlClass(t.credits)}, signedCredits(t.credits)))))
+      : h("p", {class: "meta"}, "No trades or settlements yet.")));
 }
 
 async function leaderboardView(): Promise<HTMLElement> {

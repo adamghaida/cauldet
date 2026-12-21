@@ -113,6 +113,28 @@ async function run(): Promise<void> {
   r = await call("bob", "/me"); check("winner is paid one credit a share", near(r.data.user.balance, bobCash + bobYes, 1e-6), r);
   r = await call("bob", "/markets/1/trade", {side: "yes", action: "buy", amount: 10}); check("no trading after resolution", r.status === 400, r);
 
+  // --- comments
+  r = await call(null, "/markets/1/comments", {body: "hi"}); check("visitor can't comment", r.status === 401, r);
+  r = await call("cy", "/markets/1/comments", {body: "   "}); check("blank comment refused", r.status === 400, r);
+  r = await call("cy", "/markets/1/comments", {body: "The forecast says rain."}); check("comment posts", r.status === 200, r);
+  const cid = r.data.id;
+  r = await call(null, "/markets/1");
+  check("visitor reads comments, with what the author holds", r.data.comments.length === 1 && r.data.comments[0].body === "The forecast says rain."
+    && r.data.comments[0].holds === "no" && r.data.comments[0].can_delete === false && !JSON.stringify(r.data.comments).includes("@"), r.data.comments);
+  r = await call("bob", `/comments/${cid}/delete`, {}); check("others can't delete a comment", r.status === 403, r);
+  r = await call("cy", "/markets/1"); check("author may delete", r.data.comments[0].can_delete === true, r.data.comments);
+  r = await call("ada", `/comments/${cid}/delete`, {}); check("admin deletes a comment", r.status === 200, r);
+  r = await call("ada", "/markets/1/comments", {body: "x"}); const own = r.data.id;
+  r = await call("ada", `/comments/${own}/delete`, {}); check("author deletes own comment", r.status === 200, r);
+  r = await call(null, "/markets/1"); check("deleted comments are gone", r.data.comments.length === 0, r.data.comments);
+  r = await call("ada", `/markets/${pm}/comments`, {body: "x"}); check("no commenting on a market you can't see", r.status === 404, r);
+  r = await call("cy", `/markets/${pm}/comments`, {body: "members only"}); check("member comments in a private group", r.status === 200, r);
+  const gc = r.data.id;
+  r = await call("ada", `/comments/${gc}/delete`, {}); check("outsider admin can't reach a private comment", r.status === 404, r);
+  r = await call("bob", `/comments/${gc}/delete`, {}); check("group owner deletes a comment", r.status === 200, r);
+  for (let i = 0; i < 10; i++) await call("bob", "/markets/1/comments", {body: "spam " + i});
+  r = await call("bob", "/markets/1/comments", {body: "one too many"}); check("comment flood is stopped", r.status === 429, r);
+
   // --- admin page and settings
   r = await call("bob", "/admin/users"); check("People page is admin-only", r.status === 403, r);
   r = await call("ada", "/admin/users"); check("admin sees everyone's email", r.status === 200 && r.data.users.length === 3 && r.data.users.every((u: {email: string}) => u.email.includes("@")), r);

@@ -12,6 +12,7 @@ interface Market {
 interface PricePoint { ts: number; p: number; }
 interface Trade { name: string; side: Side; shares: number; credits: number; ts: number; }
 interface Position { yes: number; no: number; }
+interface Comment { id: number; name: string; body: string; ts: number; holds: Side | null; can_delete: boolean; }
 interface Holding extends Position { market_id: number; question: string; status: "open" | "resolved"; outcome: Side | null; p_yes: number; value: number; }
 interface Ranked { id: number; name: string; balance: number; net_worth: number; }
 interface Group {
@@ -81,6 +82,12 @@ const cr = (n: number): string => Math.round(n).toLocaleString();
 const sh = (n: number): string => (Math.round(n * 100) / 100).toLocaleString(undefined, {maximumFractionDigits: 2});
 const pct = (p: number): string => (p < 0.01 ? "<1" : p > 0.99 ? ">99" : Math.round(p * 100)) + "%";
 const when = (ts: number): string => new Date(ts * 1000).toLocaleDateString(undefined, {month: "short", day: "numeric", year: "numeric"});
+// "just now", "5m ago", "3h ago", "2d ago", then the date.
+function ago(ts: number): string {
+  const s = Date.now() / 1000 - ts;
+  return s < 60 ? "just now" : s < 3600 ? Math.floor(s / 60) + "m ago" : s < 86400 ? Math.floor(s / 3600) + "h ago"
+    : s < 7 * 86400 ? Math.floor(s / 86400) + "d ago" : when(ts);
+}
 const isClosed = (m: Market): boolean => m.status === "open" && m.closes_at * 1000 <= Date.now();
 
 // ---- LMSR, mirrored from the server for trade previews ----
@@ -179,8 +186,8 @@ function chart(history: PricePoint[]): SVGElement {
 }
 
 async function marketView(id: string): Promise<HTMLElement> {
-  const {market: m, history, trades, position, can_resolve} = await api<{
-    market: Market; history: PricePoint[]; trades: Trade[]; position: Position; can_resolve: boolean}>("/markets/" + id);
+  const {market: m, history, trades, position, can_resolve, comments: firstComments} = await api<{
+    market: Market; history: PricePoint[]; trades: Trade[]; position: Position; can_resolve: boolean; comments: Comment[]}>("/markets/" + id);
   document.title = m.question + " · Cauldet";
   const tradable = m.status === "open" && !isClosed(m);
   const state: {action: "buy" | "sell"; side: Side} = {action: "buy", side: "yes"};
@@ -270,6 +277,37 @@ async function marketView(id: string): Promise<HTMLElement> {
         catch (e) { alert(messageOf(e)); }
       }}, "Resolve " + o.toUpperCase()))));
 
+  // ---- discussion: redrawn in place, so posting doesn't reset the rest of the page ----
+  let comments = firstComments;
+  const thread = h("div"), count = h("span", {class: "meta", style: "font-weight:400"});
+  const reload = async () => { comments = (await api<{comments: Comment[]}>("/markets/" + id)).comments; drawThread(); };
+  function drawThread(): void {
+    count.textContent = comments.length ? " · " + comments.length : "";
+    thread.replaceChildren(...flatten(comments.length ? comments.map(c => h("div", {class: "cmt"},
+      h("div", {class: "by"},
+        h("span", null, h("b", null, c.name), c.holds && [" ", h("span", {class: "tag " + c.holds}, "holds " + c.holds.toUpperCase())]),
+        h("span", null, ago(c.ts), c.can_delete && [" · ", h("button", {class: "link", onclick: async () => {
+          if (!confirm("Delete this comment?")) return;
+          try { await api(`/comments/${c.id}/delete`, {}); await reload(); } catch (e) { alert(messageOf(e)); }
+        }}, "Delete")])),
+      h("div", {class: "body"}, c.body)))
+      : [h("div", {class: "meta"}, "No comments yet. Say why you think it's YES or NO.")]));
+  }
+  drawThread();
+  const box = h("textarea", {rows: "2", maxlength: "1000", placeholder: "Add a comment: evidence, a source, your reasoning"});
+  const boxErr = h("div", {class: "err"});
+  const post: HTMLButtonElement = h("button", {onclick: async () => {
+    if (!box.value.trim() || post.disabled) return;
+    post.disabled = true; boxErr.textContent = "";
+    try { await api(`/markets/${id}/comments`, {body: box.value}); box.value = ""; await reload(); }
+    catch (e) { boxErr.textContent = messageOf(e); }
+    post.disabled = false;
+  }}, "Post");
+  const discussion = h("div", {class: "card"}, h("h2", null, "Discussion", count), thread,
+    user ? h("div", {class: "cmtbox"}, box, h("div", {class: "row"}, boxErr, post))
+      : h("p", {class: "meta", style: "margin:16px 0 0"}, h("a", {href: signInHref(), style: "text-decoration:underline;text-underline-offset:3px"},
+          signInText()), " to join the discussion."));
+
   const shareUrl = location.origin + "/m/" + m.id;
   const share: HTMLButtonElement = h("button", {class: "link", onclick: async () => {
     const line = m.status === "resolved" ? "Resolved " + OUTCOME(m) : pct(m.p_yes) + " chance of YES";
@@ -302,7 +340,9 @@ async function marketView(id: string): Promise<HTMLElement> {
         (position.yes > 0.005 || position.no > 0.005) && h("div", {class: "card"}, h("h2", null, "Your position"),
           position.yes > 0.005 && h("div", null, h("span", {class: "tag yes"}, "YES"), " " + sh(position.yes) + " shares"),
           position.no > 0.005 && h("div", {style: "margin-top:6px"}, h("span", {class: "tag no"}, "NO"), " " + sh(position.no) + " shares")),
-        resolveCard)));
+        resolveCard)),
+    // Below both columns, so on a phone the trade panel comes before a long thread.
+    h("div", {class: "talk"}, discussion));
 }
 
 function field(labelText: string, input: HTMLElement, hint?: string): HTMLElement {

@@ -286,19 +286,32 @@ async function listMarkets(ctx: Ctx) {
 
 async function marketDetail(ctx: Ctx, id: number) {
   const m = await getMarket(ctx.db, id, uidOf(ctx));
-  const [hist, recent, pos] = await ctx.db.batch<Record<string, unknown>>([
+  const [hist, recent, pos, talk] = await ctx.db.batch<Record<string, unknown>>([
     ctx.db.prepare(`SELECT ts, p FROM (SELECT id, ts, p_yes_after AS p FROM trades WHERE market_id = ?
                     ORDER BY id DESC LIMIT 1000) ORDER BY id`).bind(id), // the chart shows the latest 1,000 trades
     ctx.db.prepare(`SELECT u.name, t.side, t.shares, t.credits, t.ts FROM trades t
                     JOIN users u ON u.id = t.user_id WHERE t.market_id = ? ORDER BY t.id DESC LIMIT 20`).bind(id),
     ctx.db.prepare("SELECT yes, no FROM positions WHERE user_id = ? AND market_id = ?").bind(ctx.user ? ctx.user.id : -1, id),
+    // The latest 200 comments, oldest first, each with what its author holds in this market.
+    ctx.db.prepare(`SELECT * FROM (SELECT c.id, c.user_id, u.name, c.body, c.created AS ts,
+                      COALESCE(p.yes, 0) AS yes, COALESCE(p.no, 0) AS no
+                    FROM comments c JOIN users u ON u.id = c.user_id
+                    LEFT JOIN positions p ON p.user_id = c.user_id AND p.market_id = c.market_id
+                    WHERE c.market_id = ? ORDER BY c.id DESC LIMIT 200) ORDER BY id`).bind(id),
   ]);
+  // A comment can be deleted by its author, the admin, or the owner of the market's group.
+  const moderator = !!ctx.user && (!!ctx.user.is_admin || m.group_owner === ctx.user.id);
   return {
     market: marketJson(m),
     can_resolve: !!ctx.user && (!!ctx.user.is_admin || m.group_owner === ctx.user.id),
     history: [{ts: m.created, p: 0.5}, ...hist!.results],
     trades: recent!.results,
     position: pos!.results[0] || {yes: 0, no: 0},
+    comments: talk!.results.map(c => ({
+      id: c.id, name: c.name, body: c.body, ts: c.ts,
+      holds: Number(c.yes) > 0.005 && Number(c.yes) >= Number(c.no) ? "yes" : Number(c.no) > 0.005 ? "no" : null,
+      can_delete: moderator || (!!ctx.user && c.user_id === ctx.user.id),
+    })),
   };
 }
 
@@ -383,6 +396,33 @@ async function trade(ctx: Ctx, id: number, data: Body) {
             unspent: action === "buy" ? Math.max(0, amount + deltaBalance) : 0,
             unsold: action === "sell" ? Math.max(0, amount + deltaShares) : 0};
   });
+}
+
+// ---- comments: the discussion under a market ----
+
+async function addComment(ctx: Ctx, id: number, data: Body) {
+  const user = account(ctx);
+  const body = textField(data, "body", 1, 1000, "Comment");
+  await getMarket(ctx.db, id, user.id); // 404 unless they can see the market
+  // No flooding: ten comments in ten minutes is plenty.
+  const recent = await ctx.db.prepare("SELECT COUNT(*) AS n FROM comments WHERE user_id = ? AND created > ?")
+    .bind(user.id, now() - 600).first<number>("n");
+  if ((recent ?? 0) >= 10) throw new ApiError(429, "You're commenting a lot. Try again in a few minutes.");
+  const res = await ctx.db.prepare("INSERT INTO comments (market_id, user_id, body, created) VALUES (?, ?, ?, ?)")
+    .bind(id, user.id, body, now()).run();
+  return {id: res.meta.last_row_id};
+}
+
+async function deleteComment(ctx: Ctx, id: number) {
+  const user = account(ctx);
+  const c = await ctx.db.prepare(`SELECT c.user_id, c.market_id, g.owner_id AS group_owner FROM comments c
+    JOIN markets m ON m.id = c.market_id LEFT JOIN groups g ON g.id = m.group_id WHERE c.id = ?`)
+    .bind(id).first<{user_id: number; market_id: number; group_owner: number | null}>();
+  if (!c) throw new ApiError(404, "No such comment.");
+  await getMarket(ctx.db, c.market_id, user.id);
+  if (c.user_id !== user.id && !user.is_admin && c.group_owner !== user.id) throw new ApiError(403, "You can't delete that comment.");
+  await ctx.db.prepare("DELETE FROM comments WHERE id = ?").bind(id).run();
+  return {ok: true};
 }
 
 async function resolve(ctx: Ctx, id: number, data: Body) {
@@ -711,6 +751,8 @@ const ROUTES: Route[] = [ // method, path pattern, handler, who
   ["GET", /^\/api\/markets\/(\d+)$/, marketDetail, PUBLIC],
   ["POST", /^\/api\/markets\/(\d+)\/trade$/, trade, ACCOUNT],
   ["POST", /^\/api\/markets\/(\d+)\/resolve$/, resolve, ACCOUNT],
+  ["POST", /^\/api\/markets\/(\d+)\/comments$/, addComment, ACCOUNT],
+  ["POST", /^\/api\/comments\/(\d+)\/delete$/, deleteComment, ACCOUNT],
   ["GET", /^\/api\/portfolio$/, portfolio, ACCOUNT],
   ["GET", /^\/api\/leaderboard$/, leaderboard, PUBLIC],
   ["GET", /^\/api\/admin\/users$/, adminUsers, ACCOUNT],

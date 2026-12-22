@@ -81,8 +81,14 @@ async function run(): Promise<void> {
   const curve = 100 * Math.log(50); // credits that take a fresh market from 50% to 99%
   check("all-in buy spends everything and stops the price at 99%", r.status === 200 && near(r.data.p_yes, 0.99, 1e-9) && near(r.data.credits, 1000)
     && r.data.unspent === 0 && near(r.data.shares, 100 * Math.log(99) + (1000 - curve) / 0.99, 1e-6), r);
+  check("heavy buying at the limit is warned", typeof r.data.warning === "string" && r.data.warning.includes("99% limit"), r);
   r = await call("cy", "/markets/1/trade", {side: "yes", action: "buy", amount: 10});
   check("buying at 99% fills at 0.99 a share without moving the price", r.status === 200 && near(r.data.shares, 10 / 0.99) && near(r.data.p_yes, 0.99, 1e-9), r);
+  check("a small limit-price buy carries no warning", r.data.warning === null, r);
+  r = await call("bob", "/markets/1"); check("limit-price buys are counted for the buyer", near(r.data.limit_buys, 1000 - curve, 1e-6) && r.data.limit_buy_warn === 300, r.data.limit_buys);
+  r = await call("ada", "/admin/users");
+  check("admin sees who is buying at the limit", near(r.data.users.find((u: {name: string}) => u.name === "Bob").limit_buys, 1000 - curve, 1e-6)
+    && near(r.data.users.find((u: {name: string}) => u.name === "Cy").limit_buys, 10) && r.data.users.find((u: {name: string}) => u.name === "Ada").limit_buys === 0, r);
   r = await call("cy", "/markets/1/trade", {side: "no", action: "buy", amount: 100}); check("the other side moves the price back", r.status === 200 && r.data.p_yes < 0.99, r);
   const cyNo = r.data.shares;
   r = await call("ada", "/markets/1/trade", {side: "yes", action: "buy", amount: 600}); check("price returns to the limit", near(r.data.p_yes, 0.99, 1e-9), r);

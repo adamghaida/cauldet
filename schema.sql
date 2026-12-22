@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS positions (
 CREATE TABLE IF NOT EXISTS trades (
     id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, market_id INTEGER NOT NULL,
     side TEXT NOT NULL, shares REAL NOT NULL, credits REAL NOT NULL,
-    p_yes_after REAL NOT NULL, ts REAL NOT NULL);
+    p_yes_after REAL NOT NULL, ts REAL NOT NULL,
+    flat REAL NOT NULL DEFAULT 0);  -- credits of a buy that filled at the price limit's flat rate
 CREATE INDEX IF NOT EXISTS trades_market ON trades (market_id, id);
 -- Groups: anyone can make one. Markets in a private group are visible to its members only.
 CREATE TABLE IF NOT EXISTS groups (

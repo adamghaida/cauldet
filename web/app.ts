@@ -21,7 +21,7 @@ interface Group {
 }
 interface Person {
   id: number; name: string; email: string; is_admin: boolean; notify: boolean; created: number;
-  trades: number; last_trade: number | null; groups: number; balance: number; net_worth: number;
+  trades: number; last_trade: number | null; groups: number; balance: number; net_worth: number; limit_buys: number;
 }
 
 let user: User | null = null, myEmail: string | null = "";
@@ -186,8 +186,9 @@ function chart(history: PricePoint[]): SVGElement {
 }
 
 async function marketView(id: string): Promise<HTMLElement> {
-  const {market: m, history, trades, position, can_resolve, comments: firstComments} = await api<{
-    market: Market; history: PricePoint[]; trades: Trade[]; position: Position; can_resolve: boolean; comments: Comment[]}>("/markets/" + id);
+  const {market: m, history, trades, position, can_resolve, comments: firstComments, limit_buys, limit_buy_warn} = await api<{
+    market: Market; history: PricePoint[]; trades: Trade[]; position: Position; can_resolve: boolean; comments: Comment[];
+    limit_buys: number; limit_buy_warn: number}>("/markets/" + id);
   document.title = m.question + " · Cauldet";
   const tradable = m.status === "open" && !isClosed(m);
   const state: {action: "buy" | "sell"; side: Side} = {action: "buy", side: "yes"};
@@ -225,7 +226,11 @@ async function marketView(id: string): Promise<HTMLElement> {
       if (state.action === "buy") {
         const onCurve = Math.min(v, fits), flat = v - onCurve;
         const s = (onCurve > 0 ? sharesFor(m.b, qs, qo, onCurve) : 0) + flat / 0.99;
+        // Leaning on limit-price bets? Say so before they place another.
+        const week = limit_buys + flat;
         preview.replaceChildren(
+          ...(flat > 0.005 && week > limit_buy_warn ? [h("div", {class: "warn"}, "That would make " + cr(week) +
+            " cr this week in bets at the 99% limit. They pay about 1% and move no price, so they're watched.")] : []),
           ...(flat > 0.005 ? [SIDE + " is at 99%, the limit" + (onCurve > 0.005 ? " after the first " + cr(onCurve) + " cr" : "") +
             ", so the rest buys at 0.99 cr a share without moving the price. "] : []),
           "You get ", h("b", null, sh(s) + " shares"), " at an average of " + (v / s).toFixed(2) +
@@ -245,7 +250,8 @@ async function marketView(id: string): Promise<HTMLElement> {
       if (go.disabled) return;
       go.disabled = true;
       try {
-        await api(`/markets/${id}/trade`, {side: state.side, action: state.action, amount: parseFloat(input.value)});
+        const done = await api<{warning: string | null}>(`/markets/${id}/trade`, {side: state.side, action: state.action, amount: parseFloat(input.value)});
+        if (done.warning) alert(done.warning);
         user = (await api<{user: User | null}>("/me")).user;
         render();
       } catch (e) { err.textContent = messageOf(e); go.disabled = false; }
@@ -449,7 +455,7 @@ function settingsView(): HTMLElement {
 // ---- admin ----
 async function adminView(): Promise<HTMLElement> {
   if (!user || !user.is_admin) { location.replace("#/"); return h("div"); }
-  const {users, mail_ready} = await api<{users: Person[]; mail_ready: boolean}>("/admin/users");
+  const {users, mail_ready, limit_buy_warn} = await api<{users: Person[]; mail_ready: boolean; limit_buy_warn: number}>("/admin/users");
   const mailNote = h("span", {class: "meta"}, mail_ready ? "Email is set up." : "Email isn't set up yet, so nothing is being sent.");
   const test: HTMLButtonElement = h("button", {onclick: async () => {
     test.disabled = true; mailNote.textContent = "Sending…";
@@ -469,7 +475,8 @@ async function adminView(): Promise<HTMLElement> {
     h("div", {style: "display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:16px 0 20px"}, test, mailNote),
     h("div", {class: "card", style: "overflow-x:auto"}, h("table", null,
       h("tr", null, h("th", null, "Name"), h("th", null, "Email"), h("th", null, "Emails"), h("th", null, "Joined"), h("th", null, "Last trade"),
-        h("th", {class: "num"}, "Trades"), h("th", {class: "num"}, "Groups"), h("th", {class: "num"}, "Cash"), h("th", {class: "num"}, "Net worth")),
+        h("th", {class: "num"}, "Trades"), h("th", {class: "num"}, "Groups"),
+        h("th", {class: "num", title: "Credits spent this week on buys at the 99% price limit"}, "Limit buys, 7d"), h("th", {class: "num"}, "Cash"), h("th", {class: "num"}, "Net worth")),
       users.map(u => h("tr", null,
         h("td", {style: "font-weight:600;white-space:nowrap"}, u.name + (u.is_admin ? " (admin)" : "")),
         h("td", null, h("a", {href: "mailto:" + u.email, style: "text-decoration:underline;text-underline-offset:3px"}, u.email)),
@@ -477,6 +484,8 @@ async function adminView(): Promise<HTMLElement> {
         h("td", {style: "white-space:nowrap"}, when(u.created)),
         h("td", {style: "white-space:nowrap"}, u.last_trade ? when(u.last_trade) : "never"),
         h("td", {class: "num"}, u.trades), h("td", {class: "num"}, u.groups),
+        h("td", {class: "num" + (u.limit_buys > limit_buy_warn ? " down" : ""), style: u.limit_buys > limit_buy_warn ? "font-weight:600" : ""},
+          u.limit_buys > 0.5 ? cr(u.limit_buys) + " cr" : "0"),
         h("td", {class: "num"}, cr(u.balance) + " cr"), h("td", {class: "num"}, cr(u.net_worth) + " cr"))))));
 }
 

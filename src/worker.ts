@@ -8,6 +8,13 @@ import {cardPng, type Card} from "./card.ts";
 const START_BALANCE = 1000;   // credits every new account gets
 const LIQUIDITY = 100;        // LMSR "b": higher = prices move less per credit
 const PRICE_FLOOR = 0.01;     // no trade can push the chance of YES below 1% or above 99%; past that, trades fill at a flat price
+// Buying at the limit's flat price is nearly risk-free, so it is counted. Past this many credits of it
+// in a week the buyer is warned, and the admin's People page shows the figure.
+const LIMIT_BUY_WARN = 300, LIMIT_BUY_WINDOW = 7 * 86400;
+const LIMIT_BUYS = `COALESCE((SELECT SUM(flat) FROM trades t WHERE t.user_id = ? AND t.ts > ?), 0)`;
+const limitWarning = (total: number): string | null => total > LIMIT_BUY_WARN
+  ? `You've put ${Math.round(total).toLocaleString("en-US")} credits this week into bets at the 99% limit. They pay about 1% and move no price, so they're watched: Cauldet is for calling outcomes people disagree on.`
+  : null;
 const EDGE = Math.log((1 - PRICE_FLOOR) / PRICE_FLOOR); // how far ahead one side's shares are at that limit, in units of b
 
 class ApiError extends Error {
@@ -286,7 +293,7 @@ async function listMarkets(ctx: Ctx) {
 
 async function marketDetail(ctx: Ctx, id: number) {
   const m = await getMarket(ctx.db, id, uidOf(ctx));
-  const [hist, recent, pos, talk] = await ctx.db.batch<Record<string, unknown>>([
+  const [hist, recent, pos, talk, lim] = await ctx.db.batch<Record<string, unknown>>([
     ctx.db.prepare(`SELECT ts, p FROM (SELECT id, ts, p_yes_after AS p FROM trades WHERE market_id = ?
                     ORDER BY id DESC LIMIT 1000) ORDER BY id`).bind(id), // the chart shows the latest 1,000 trades
     ctx.db.prepare(`SELECT u.name, t.side, t.shares, t.credits, t.ts FROM trades t
@@ -298,6 +305,7 @@ async function marketDetail(ctx: Ctx, id: number) {
                     FROM comments c JOIN users u ON u.id = c.user_id
                     LEFT JOIN positions p ON p.user_id = c.user_id AND p.market_id = c.market_id
                     WHERE c.market_id = ? ORDER BY c.id DESC LIMIT 200) ORDER BY id`).bind(id),
+    ctx.db.prepare(`SELECT ${LIMIT_BUYS} AS n`).bind(ctx.user ? ctx.user.id : -1, now() - LIMIT_BUY_WINDOW),
   ]);
   // A comment can be deleted by its author, the admin, or the owner of the market's group.
   const moderator = !!ctx.user && (!!ctx.user.is_admin || m.group_owner === ctx.user.id);
@@ -307,6 +315,8 @@ async function marketDetail(ctx: Ctx, id: number) {
     history: [{ts: m.created, p: 0.5}, ...hist!.results],
     trades: recent!.results,
     position: pos!.results[0] || {yes: 0, no: 0},
+    // This week's buys at the limit's flat price, and the point past which the page warns about them.
+    limit_buys: Number(lim!.results[0]?.n ?? 0), limit_buy_warn: LIMIT_BUY_WARN,
     comments: talk!.results.map(c => ({
       id: c.id, name: c.name, body: c.body, ts: c.ts,
       holds: Number(c.yes) > 0.005 && Number(c.yes) >= Number(c.no) ? "yes" : Number(c.no) > 0.005 ? "no" : null,
@@ -361,6 +371,7 @@ async function trade(ctx: Ctx, id: number, data: Body) {
     // the limit's own price (0.99 a share for a buy, 0.01 for a sale) without moving the market,
     // so nobody is ever locked out: buying the side everyone agrees on just earns about 1%.
     let deltaShares: number, deltaBalance: number, moved: number; // moved: the shares that go through the market maker
+    let flat = 0; // credits of a buy that filled at the limit's flat price
     if (action === "buy") {
       if (amount < 1) throw new ApiError(400, "Minimum buy is 1 credit.");
       if (amount > balance + 1e-9) throw new ApiError(400, "You don't have that many credits.");
@@ -368,7 +379,8 @@ async function trade(ctx: Ctx, id: number, data: Body) {
       const fits = Math.max(0, lmsrCost(m.b, qOther + EDGE * m.b, qOther) - lmsrCost(m.b, qSide, qOther));
       const onCurve = Math.min(credits, fits);
       moved = onCurve > 0 ? sharesForCredits(m.b, qSide, qOther, onCurve) : 0;
-      deltaShares = moved + (credits - onCurve) / (1 - PRICE_FLOOR);
+      flat = credits - onCurve;
+      deltaShares = moved + flat / (1 - PRICE_FLOOR);
       deltaBalance = -credits;
     } else {
       if (amount < 0.01) throw new ApiError(400, "Enter how many shares to sell (at least 0.01).");
@@ -390,10 +402,11 @@ async function trade(ctx: Ctx, id: number, data: Body) {
       db.prepare("UPDATE users SET balance = balance + ? WHERE id = ?").bind(deltaBalance, uid),
       db.prepare("INSERT OR IGNORE INTO positions (user_id, market_id) VALUES (?, ?)").bind(uid, id),
       db.prepare(`UPDATE positions SET ${side} = ${side} + ? WHERE user_id = ? AND market_id = ?`).bind(deltaShares, uid, id),
-      db.prepare("INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts) VALUES (?, ?, ?, ?, ?, ?, ?)")
-        .bind(uid, id, side, deltaShares, -deltaBalance, pAfter, now()),
+      db.prepare("INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts, flat) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .bind(uid, id, side, deltaShares, -deltaBalance, pAfter, now(), flat),
     ]);
-    return {shares: deltaShares, credits: -deltaBalance, p_yes: pAfter,
+    const limitBuys = flat > 0 ? await db.prepare(`SELECT ${LIMIT_BUYS} AS n`).bind(uid, now() - LIMIT_BUY_WINDOW).first<number>("n") ?? 0 : 0;
+    return {warning: limitWarning(limitBuys), shares: deltaShares, credits: -deltaBalance, p_yes: pAfter,
             unspent: action === "buy" ? Math.max(0, amount + deltaBalance) : 0,
             unsold: action === "sell" ? Math.max(0, amount + deltaShares) : 0};
   });
@@ -624,15 +637,16 @@ async function unsubscribe(request: Request, env: Env, url: URL): Promise<Respon
 // Admin only: every account with its email. Emails are shown to nobody else.
 async function adminUsers(ctx: Ctx) {
   if (!account(ctx).is_admin) throw new ApiError(403, "Only the admin can see this.");
-  type Row = Pick<UserRow, "id" | "name" | "email" | "is_admin" | "created" | "notify"> & {trades: number; last_trade: number | null; groups: number};
+  type Row = Pick<UserRow, "id" | "name" | "email" | "is_admin" | "created" | "notify"> & {trades: number; last_trade: number | null; groups: number; limit_buys: number};
   const [{results}, board] = [await ctx.db.prepare(
     `SELECT u.id, u.name, u.email, u.is_admin, u.created, u.notify,
             (SELECT COUNT(*) FROM trades t WHERE t.user_id = u.id) AS trades,
             (SELECT MAX(ts) FROM trades t WHERE t.user_id = u.id) AS last_trade,
-            (SELECT COUNT(*) FROM group_members gm WHERE gm.user_id = u.id) AS groups
-     FROM users u ORDER BY u.created`).all<Row>(), await ranking(ctx.db)];
+            (SELECT COUNT(*) FROM group_members gm WHERE gm.user_id = u.id) AS groups,
+            COALESCE((SELECT SUM(flat) FROM trades t WHERE t.user_id = u.id AND t.ts > ?), 0) AS limit_buys
+     FROM users u ORDER BY u.created`).bind(now() - LIMIT_BUY_WINDOW).all<Row>(), await ranking(ctx.db)];
   const worth = new Map(board.map(r => [r.id, r]));
-  return {mail_ready: mailReady(ctx.env), users: results.map(u => ({...u, is_admin: !!u.is_admin, notify: u.notify !== 0,
+  return {mail_ready: mailReady(ctx.env), limit_buy_warn: LIMIT_BUY_WARN, users: results.map(u => ({...u, is_admin: !!u.is_admin, notify: u.notify !== 0,
     balance: worth.get(u.id)?.balance ?? 0, net_worth: worth.get(u.id)?.net_worth ?? 0}))};
 }
 

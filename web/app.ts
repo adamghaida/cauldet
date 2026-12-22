@@ -213,27 +213,29 @@ async function marketView(id: string): Promise<HTMLElement> {
     const preview = h("div", {class: "preview"}), err = h("div", {class: "err"});
     const go = h("button", {class: "primary", style: "width:100%"}, state.action === "buy" ? "Buy " : "Sell ", state.side.toUpperCase());
     const [qs, qo] = state.side === "yes" ? [m.q_yes, m.q_no] : [m.q_no, m.q_yes];
-    // The most a buy can spend before this side hits 99%; a bigger buy fills that far (the server does the same).
-    const fits = cost(m.b, qo + Math.log(99) * m.b, qo) - cost(m.b, qs, qo);
+    // What moves the price before a side hits its 1%-99% limit; the rest of a trade fills at the
+    // limit's flat price without moving the market (the server does the same).
+    const fits = Math.max(0, cost(m.b, qo + Math.log(99) * m.b, qo) - cost(m.b, qs, qo));
+    const room = Math.max(0, qs - (qo - Math.log(99) * m.b));
+    const SIDE = state.side.toUpperCase(), other = state.side === "yes" ? "NO" : "YES";
     const update = () => {
       const v = parseFloat(input.value);
       err.textContent = "";
       if (!(v > 0)) { preview.replaceChildren(); return; }
       if (state.action === "buy") {
-        if (fits < 0.01) { preview.replaceChildren(state.side.toUpperCase() + " is already at 99%, so there's nothing left to buy."); return; }
-        const spend = Math.min(v, fits), s = sharesFor(m.b, qs, qo, spend);
+        const onCurve = Math.min(v, fits), flat = v - onCurve;
+        const s = (onCurve > 0 ? sharesFor(m.b, qs, qo, onCurve) : 0) + flat / 0.99;
         preview.replaceChildren(
-          ...(spend < v ? ["Only ", h("b", null, cr(spend) + " cr"), " fits before " + state.side.toUpperCase() + " hits 99%; the rest stays in your balance. "] : []),
-          "You get ", h("b", null, sh(s) + " shares"), " at an average of " + (spend / s).toFixed(2) +
-          " cr. Pays ", h("b", null, cr(s) + " cr"), " if " + state.side.toUpperCase() + ".");
+          ...(flat > 0.005 ? [SIDE + " is at 99%, the limit" + (onCurve > 0.005 ? " after the first " + cr(onCurve) + " cr" : "") +
+            ", so the rest buys at 0.99 cr a share without moving the price. "] : []),
+          "You get ", h("b", null, sh(s) + " shares"), " at an average of " + (v / s).toFixed(2) +
+          " cr. Pays ", h("b", null, cr(s) + " cr"), " if " + SIDE + ".");
       } else {
-        const other = state.side === "yes" ? "NO" : "YES";
-        const room = qs - (qo - Math.log(99) * m.b); // shares that can be sold before the other side hits 99%
-        if (room < 0.01) { preview.replaceChildren(other + " is already at 99%, so " + state.side.toUpperCase() + " can't be sold right now."); return; }
-        const s = Math.min(v, held, room);
-        const got = cost(m.b, qs, qo) - cost(m.b, qs - s, qo);
+        const s = Math.min(v, held), onCurve = Math.min(s, room), flat = s - onCurve;
+        const got = cost(m.b, qs, qo) - cost(m.b, qs - onCurve, qo) + flat * 0.01;
         preview.replaceChildren(
-          ...(s < Math.min(v, held) ? ["Only ", h("b", null, sh(s) + " shares"), " can be sold before " + other + " hits 99%; you keep the rest. "] : []),
+          ...(flat > 0.005 ? [other + " is at 99%, the limit, so " + (onCurve > 0.005 ? "the last " + sh(flat) + " shares sell" : "these sell") +
+            " at 0.01 cr each without moving the price. "] : []),
           "You receive ", h("b", null, sh(got) + " cr"), " for " + sh(s) + " shares.");
       }
     };
@@ -259,8 +261,8 @@ async function marketView(id: string): Promise<HTMLElement> {
         h("button", {class: "no" + (state.side === "no" ? " on" : ""), onclick: () => set({side: "no"})}, "NO " + Math.round((1 - m.p_yes) * 100) + "%")),
       input,
       h("div", {class: "hint"}, state.action === "buy"
-        ? ["Balance: " + cr(me.balance) + " cr. ", fits >= 1 && me.balance >= 1 && h("button", {class: "link",
-            onclick: () => { input.value = String(Math.floor(Math.min(me.balance, fits) * 100) / 100); update(); }}, "Max")]
+        ? ["Balance: " + cr(me.balance) + " cr. ", me.balance >= 1 && h("button", {class: "link",
+            onclick: () => { input.value = String(Math.floor(me.balance * 100) / 100); update(); }}, "Max")]
         : ["You hold " + sh(held) + " " + state.side.toUpperCase() + " shares. ",
            held > 0 && h("button", {class: "link", onclick: () => { input.value = String(held); update(); }}, "Sell all")]),
       preview, go, err);

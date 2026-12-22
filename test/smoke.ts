@@ -76,11 +76,19 @@ async function run(): Promise<void> {
   check("buying then selling everything returns the same credits", r.status === 200 && near(r.data.credits, -100, 1e-6) && near(r.data.p_yes, 0.5), r);
   r = await call("ada", "/me"); check("balance back to 1,000", near(r.data.user.balance, 1000, 1e-6), r);
 
-  // --- the 1%-99% limit: an oversized buy fills to the line, the rest stays with the buyer
+  // --- the 1%-99% limit: a trade moves the price only that far; the rest fills at the limit's flat price
   r = await call("bob", "/markets/1/trade", {side: "yes", action: "buy", amount: 1000});
-  check("all-in buy stops at 99%", r.status === 200 && near(r.data.p_yes, 0.99, 1e-9) && r.data.unspent > 500 && near(r.data.credits + r.data.unspent, 1000, 1e-6), r);
-  r = await call("bob", "/markets/1/trade", {side: "yes", action: "buy", amount: 10}); check("no buying past 99%", r.status === 400, r);
-  r = await call("cy", "/markets/1/trade", {side: "no", action: "buy", amount: 100}); check("the other side can still buy", r.status === 200 && r.data.p_yes < 0.99, r);
+  const curve = 100 * Math.log(50); // credits that take a fresh market from 50% to 99%
+  check("all-in buy spends everything and stops the price at 99%", r.status === 200 && near(r.data.p_yes, 0.99, 1e-9) && near(r.data.credits, 1000)
+    && r.data.unspent === 0 && near(r.data.shares, 100 * Math.log(99) + (1000 - curve) / 0.99, 1e-6), r);
+  r = await call("cy", "/markets/1/trade", {side: "yes", action: "buy", amount: 10});
+  check("buying at 99% fills at 0.99 a share without moving the price", r.status === 200 && near(r.data.shares, 10 / 0.99) && near(r.data.p_yes, 0.99, 1e-9), r);
+  r = await call("cy", "/markets/1/trade", {side: "no", action: "buy", amount: 100}); check("the other side moves the price back", r.status === 200 && r.data.p_yes < 0.99, r);
+  const cyNo = r.data.shares;
+  r = await call("ada", "/markets/1/trade", {side: "yes", action: "buy", amount: 600}); check("price returns to the limit", near(r.data.p_yes, 0.99, 1e-9), r);
+  r = await call("cy", "/markets/1/trade", {side: "no", action: "sell", amount: 10});
+  check("selling at the 1% end pays 0.01 a share without moving the price", r.status === 200 && near(r.data.credits, -0.1) && near(r.data.p_yes, 0.99, 1e-9) && r.data.unsold === 0, r);
+  r = await call("cy", "/markets/1/trade", {side: "no", action: "sell", amount: cyNo}); check("still can't sell more than held", r.status === 400, r);
 
   // --- concurrent buys can't overspend
   const results = await Promise.all(Array.from({length: 8}, () => call("ada", "/markets/1/trade", {side: "no", action: "buy", amount: 300})));

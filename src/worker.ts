@@ -7,7 +7,7 @@ import {cardPng, type Card} from "./card.ts";
 
 const START_BALANCE = 1000;   // credits every new account gets
 const LIQUIDITY = 100;        // LMSR "b": higher = prices move less per credit
-const PRICE_FLOOR = 0.01;     // no trade can push the chance of YES below 1% or above 99%
+const PRICE_FLOOR = 0.01;     // no trade can push the chance of YES below 1% or above 99%; past that, trades fill at a flat price
 const EDGE = Math.log((1 - PRICE_FLOOR) / PRICE_FLOOR); // how far ahead one side's shares are at that limit, in units of b
 
 class ApiError extends Error {
@@ -356,29 +356,30 @@ async function trade(ctx: Ctx, id: number, data: Body) {
     const held = pos?.results[0]?.[side] ?? 0;
     let [qSide, qOther] = side === "yes" ? [m.q_yes, m.q_no] : [m.q_no, m.q_yes];
 
-    let deltaShares: number, deltaBalance: number;
+    // Markets are thin, so one person could otherwise slam a price to 0% or 100% with a single buy.
+    // A trade moves the price only as far as the 1%-99% limit. Whatever is left of it then fills at
+    // the limit's own price (0.99 a share for a buy, 0.01 for a sale) without moving the market,
+    // so nobody is ever locked out: buying the side everyone agrees on just earns about 1%.
+    let deltaShares: number, deltaBalance: number, moved: number; // moved: the shares that go through the market maker
     if (action === "buy") {
       if (amount < 1) throw new ApiError(400, "Minimum buy is 1 credit.");
       if (amount > balance + 1e-9) throw new ApiError(400, "You don't have that many credits.");
-      // Markets are thin, so one person could otherwise slam a price to 0% or 100% with a single buy.
-      // A buy that is too big fills as far as the 99% line; the rest of the credits stay with the buyer.
-      const fits = lmsrCost(m.b, qOther + EDGE * m.b, qOther) - lmsrCost(m.b, qSide, qOther);
-      if (fits < 0.01) throw new ApiError(400, `${side.toUpperCase()} is already at 99%, so there's nothing left to buy.`);
-      const credits = Math.min(amount, balance, fits);
-      deltaShares = sharesForCredits(m.b, qSide, qOther, credits);
+      const credits = Math.min(amount, balance);
+      const fits = Math.max(0, lmsrCost(m.b, qOther + EDGE * m.b, qOther) - lmsrCost(m.b, qSide, qOther));
+      const onCurve = Math.min(credits, fits);
+      moved = onCurve > 0 ? sharesForCredits(m.b, qSide, qOther, onCurve) : 0;
+      deltaShares = moved + (credits - onCurve) / (1 - PRICE_FLOOR);
       deltaBalance = -credits;
     } else {
       if (amount < 0.01) throw new ApiError(400, "Enter how many shares to sell (at least 0.01).");
       if (amount > held + 1e-6) throw new ApiError(400, `You only hold ${held.toFixed(2)} ${side.toUpperCase()} shares.`);
-      // The same 1%-99% limit as buying: selling one side pushes the other side's price up.
-      const other = side === "yes" ? "NO" : "YES";
-      const fits = qSide - (qOther - EDGE * m.b);
-      if (fits < 0.01) throw new ApiError(400, `${other} is already at 99%, so ${side.toUpperCase()} can't be sold right now.`);
-      const shares = Math.min(amount, held, fits);
-      deltaBalance = lmsrCost(m.b, qSide, qOther) - lmsrCost(m.b, qSide - shares, qOther);
+      const shares = Math.min(amount, held);
+      const onCurve = Math.min(shares, Math.max(0, qSide - (qOther - EDGE * m.b))); // selling one side pushes the other's price up
+      moved = -onCurve;
+      deltaBalance = lmsrCost(m.b, qSide, qOther) - lmsrCost(m.b, qSide - onCurve, qOther) + (shares - onCurve) * PRICE_FLOOR;
       deltaShares = -shares;
     }
-    qSide += deltaShares;
+    qSide += moved;
     const [qYes, qNo] = side === "yes" ? [qSide, qOther] : [qOther, qSide];
     const pAfter = priceYes(m.b, qYes, qNo);
 

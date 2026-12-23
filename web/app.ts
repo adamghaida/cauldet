@@ -519,13 +519,17 @@ async function newMarketView(groupId?: string): Promise<HTMLElement> {
     h("p", {class: "sub"}, "Ask a yes/no question with a clear answer by a clear date. The admin resolves it; in a group, the group's owner can too."),
     h("form", {class: "card", onsubmit: async e => {
       e.preventDefault();
+      // A second press while the first is still being saved would create it twice.
+      const form = e.currentTarget as HTMLFormElement;
+      if (form.dataset.busy) return;
+      form.dataset.busy = "1";
       try {
         const answers = several.checked
           ? [...answerList.querySelectorAll("input")].map(i => i.value.trim()).filter(Boolean) : undefined;
         const {id} = await api<{id: number}>("/markets", {question: q.value, description: d.value, closes_at: new Date(c.value).getTime() / 1000,
           group_id: where.value ? Number(where.value) : null, answers});
         go("/m/" + id);
-      } catch (ex) { err.textContent = messageOf(ex); }
+      } catch (ex) { err.textContent = messageOf(ex); delete form.dataset.busy; }
     }},
       field("Question", q),
       h("div", {class: "field"}, h("label", {style: "display:flex;align-items:center;font-size:15px;color:var(--ink)"}, several, "Several answers, instead of yes or no")),
@@ -649,10 +653,14 @@ function newGroupView(): HTMLElement {
     h("p", {class: "sub"}, "You'll get an invite link to share. You can resolve the markets in your own group."),
     h("form", {class: "card", onsubmit: async e => {
       e.preventDefault();
+      // A second press while the first is still being saved would create it twice.
+      const form = e.currentTarget as HTMLFormElement;
+      if (form.dataset.busy) return;
+      form.dataset.busy = "1";
       try {
         const {id} = await api<{id: number}>("/groups", {name: name.value, description: desc.value, is_private: priv.checked});
         go("/g/" + id);
-      } catch (ex) { err.textContent = messageOf(ex); }
+      } catch (ex) { err.textContent = messageOf(ex); delete form.dataset.busy; }
     }},
       field("Group name", name), field("Description (optional)", desc),
       h("div", {class: "field"},

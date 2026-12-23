@@ -27,13 +27,15 @@
 <div id="feedback" role="status"></div>
 <main id="app" tabindex="-1"><p class="empty" role="status">Loading Cauldet…</p></main>
 <footer>
-  <div class="footer-sections">
-    <section aria-labelledby="about-heading">
-      <h2 id="about-heading">About Cauldet</h2>
-      <p>Cauldet is a play-money prediction market for the Carnegie Mellon community. Use your CMU email to create markets and trade on campus questions, from shuttle schedules to tournament results. Anyone can browse public markets and the leaderboard.</p>
-    </section>
-    <section class="faq" aria-labelledby="faq-heading">
-      <h2 id="faq-heading">Frequently asked questions</h2>
+  <div class="footer-links">
+    <h2 id="about-heading">About Cauldet</h2>
+    <a class="profile-link" href="#/faq">FAQ</a>
+  </div>
+  <p>Cauldet is an independent student project for the campus community. It is not affiliated with or endorsed by Carnegie Mellon University.</p>
+</footer>
+<template id="faq-page">
+    <section class="faq wide" aria-labelledby="faq-heading">
+      <h1 id="faq-heading">Frequently asked questions</h1>
       <details class="disclosure">
         <summary>What are credits?</summary>
         <p>Every account starts with 1,000 credits. Credits are in-game points with no cash value. They can't be bought or cashed out.</p>
@@ -44,16 +46,12 @@
         <p>Outcomes start at equal prices. Buying raises an outcome's price, and selling lowers it. Market trades are priced across the full change in price, so a large order can have a different average price from the one shown before the trade.</p>
       </details>
       <details class="disclosure">
-        <summary>How do limit orders work?</summary>
-        <p>Set the highest price you'll pay or the lowest price you'll accept per share. Matching orders trade at the resting order's price, with the best price first and earlier orders first at the same price. Orders can fill in part. The market maker can fill the remaining shares if they all fit within your limit. You can cancel the rest in Portfolio.</p>
-      </details>
-      <details class="disclosure">
         <summary>How are markets settled?</summary>
-        <p>The site admin or a market's group owner uses the published resolution criteria to settle it. Each winning share pays 1 credit. Other shares pay zero. If a market is voided, each share pays 1 credit divided by the number of outcomes.</p>
+        <p>The site admin or a market's group owner uses the published resolution criteria to settle it. Each winning share pays 1 credit. Other shares pay zero. Traders can flag an inaccurate settlement for admin review.</p>
       </details>
       <details class="disclosure">
         <summary>How are portfolio value and profit calculated?</summary>
-        <p>Portfolio value adds your credit balance, including credits reserved for open orders, to the current value of your open shares. For example, 20 shares at 0.65 credits are worth 13 credits.</p>
+        <p>Portfolio value adds your credit balance to the current value of your open shares. For example, 20 shares at 0.65 credits are worth 13 credits.</p>
         <p>Realized profit or loss is what you received from sales and settlements minus the cost of those shares. Unrealized profit or loss is what your remaining shares are worth at current prices minus their cost. Cost is tracked as a weighted average for each outcome.</p>
       </details>
       <details class="disclosure">
@@ -69,8 +67,7 @@
         <p>We may offer prizes for top finishers in future leaderboard competitions. Any prizes, eligibility rules, and scoring dates would be announced before a competition begins.</p>
       </details>
     </section>
-  </div>
-</footer>
+</template>
 <script src="/app.js"></script>
 </body>
 </html>

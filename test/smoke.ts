@@ -2,6 +2,8 @@
 // Run with `npm test`. No Cloudflare account is needed.
 import {spawn, execFileSync} from "node:child_process";
 import {copyFileSync, existsSync, rmSync} from "node:fs";
+import {createServer} from "node:http";
+import type {AddressInfo} from "node:net";
 
 const PORT = 8791, STATE = ".wrangler/test-state", BASE = `http://127.0.0.1:${PORT}`;
 const wrangler = (...args: string[]) => execFileSync("npx", ["wrangler", ...args], {stdio: ["ignore", "pipe", "pipe"], env: {...process.env, WRANGLER_HIDE_BANNER: "true"}});
@@ -10,7 +12,23 @@ if (!existsSync(".dev.vars")) copyFileSync(".dev.vars.example", ".dev.vars");
 rmSync(STATE, {recursive: true, force: true});
 wrangler("d1", "execute", "polycmu", "--local", "--persist-to", STATE, "--file=schema.sql");
 
-const server = spawn("npx", ["wrangler", "dev", "--port", String(PORT), "--persist-to", STATE],
+type TestEmail = {to: string[]; subject: string; text: string};
+const settlementEmails: TestEmail[] = [];
+let rejectSettlementEmails = false;
+const mail = createServer(async (request, response) => {
+  const chunks = [];
+  for await (const chunk of request) chunks.push(chunk);
+  const batch = JSON.parse(Buffer.concat(chunks).toString()) as TestEmail[];
+  const reports = batch.filter(message => message.subject === "Cauldet settlement report");
+  settlementEmails.push(...reports);
+  response.writeHead(reports.length && rejectSettlementEmails ? 503 : 200).end("{}");
+});
+await new Promise<void>((resolve, reject) => mail.once("error", reject).listen(0, "127.0.0.1", resolve));
+const mailPort = (mail.address() as AddressInfo).port;
+
+const server = spawn("npx", ["wrangler", "dev", "--port", String(PORT), "--persist-to", STATE,
+  "--var", "ADMIN_ANDREW_IDS:ada", "--var", "RESEND_API_KEY:local-test",
+  "--var", `RESEND_API_URL:http://127.0.0.1:${mailPort}`],
   {stdio: ["ignore", "pipe", "pipe"], detached: true, env: {...process.env, WRANGLER_HIDE_BANNER: "true"}});
 let log = "";
 server.stdout.on("data", d => log += d); server.stderr.on("data", d => log += d);
@@ -47,9 +65,11 @@ async function run(): Promise<void> {
   // --- accounts
   r = await call(null, "/me"); check("visitor is nobody", r.status === 200 && r.data.user === null && r.data.email === null, r);
   r = await call(null, "/join", {name: "Ghost"}); check("visitor can't join", r.status === 401, r);
-  r = await call("ada", "/join", {name: "Ada"}); check("first to join is admin", r.status === 200 && r.data.user.is_admin && r.data.user.balance === 1000, r);
+  r = await call("bob", "/join", {name: "Bob"});
+  check("first account without configured ID is not admin", r.status === 200 && !r.data.user.is_admin, r);
+  r = await call("ada", "/join", {name: "Ada"});
+  check("configured Andrew ID is admin", r.status === 200 && r.data.user.is_admin && r.data.user.balance === 1000, r);
   r = await call("ada", "/join", {name: "Ada again"}); check("can't join twice", r.status === 409, r);
-  r = await call("bob", "/join", {name: "Bob"}); check("second is not admin", r.status === 200 && !r.data.user.is_admin, r);
   await call("cy", "/join", {name: "Cy"});
   r = await call("ada+2", "/me"); check("plus-addresses are not signed in", r.data.email === null, r);
   const outsider = await fetch(BASE + "/api/me", {headers: {"X-Dev-Email": "x@gmail.com"}}).then(x => x.json()) as {email: string | null};
@@ -172,17 +192,10 @@ async function run(): Promise<void> {
   check("large multi outcome buy protects the least probable outcomes", r.status === 200
     && near(r.data.prices[3], .97) && near(Math.min(...r.data.prices), .01) && r.data.unspent > 0, r);
 
-  // --- CSV exports retain their headers when the book is empty
-  for (const path of ["/markets/1", multi]) {
-    const csv = await fetch(BASE + `/api${path}/orderbook.csv`, {headers: {"X-Dev-Email": "anon"}});
-    check("empty book export has fixed headers and no trade or market text", csv.ok
-      && (await csv.text()) === "market_id,market_name,outcome,order_side,price,available_quantity,snapshot_timestamp\r\n"
-      && /^attachment; filename="market-\d+-orderbook-\d{4}-\d\d-\d\d.csv"$/.test(csv.headers.get("Content-Disposition") || ""), csv.status);
-  }
-  const privateCsv = await fetch(BASE + `/api/markets/${pm}/orderbook.csv`, {headers: {"X-Dev-Email": "anon"}});
-  check("private book export denied", privateCsv.status === 404, privateCsv.status);
-  const memberCsv = await fetch(BASE + `/api/markets/${pm}/orderbook.csv`, {headers: {"X-Dev-Email": "cy@andrew.cmu.edu"}});
-  check("member can export the private book", memberCsv.status === 200, memberCsv.status);
+  // --- public depth and CSV were removed
+  r = await call(null, multi);
+  check("market detail excludes order book data", r.status === 200 && !("order_book" in r.data), r);
+  check("order book CSV is no longer available", (await call(null, multi + "/orderbook.csv")).status === 404);
   // --- group membership policies are enforced by the API
   r = await call("bob", "/groups", {mode: "public", name: "Public group", description: ""});
   const publicGroup = "/groups/" + r.data.id;
@@ -232,22 +245,9 @@ async function run(): Promise<void> {
   check("private invite preview protects group content", r.status === 200 && r.data.group.name === null, r);
   check("replacement invite accepted", replacement !== code && (await call("ada", `/invites/${replacement}/join`, {})).status === 200);
 
-  const passcode = "correct example passphrase";
-  r = await call("bob", "/groups", {mode: "passcode", name: "Passphrase group", description: "", passcode});
-  check("protected group created without returning passphrase", r.status === 200 && !JSON.stringify(r.data).includes(passcode), r);
-  const protectedGroup = "/groups/" + r.data.id;
-  for (let i = 0; i < 5; i++) {
-    r = await call("cy", protectedGroup + "/join", {passcode: "incorrect sample passphrase"});
-    check("incorrect passphrase denied", r.status === 403, r);
-  }
-  check("passphrase attempts are limited", (await call("cy", protectedGroup + "/join", {passcode})).status === 429);
-  const rotated = "rotated example passphrase";
-  await call("bob", protectedGroup + "/settings", {mode: "passcode", passcode: rotated});
-  check("old passphrase rejected after rotation", (await call("ada", protectedGroup + "/join", {passcode})).status === 403);
-  check("rotated passphrase works", (await call("ada", protectedGroup + "/join", {passcode: rotated})).status === 200);
-  await call("bob", protectedGroup + "/settings", {mode: "public"});
-  check("owner can remove passphrase by switching to open membership", (await call("cy", protectedGroup + "/join", {})).status === 200);
-
+  check("passphrase mode cannot be created or enabled", (await call("bob", "/groups",
+    {mode: "passcode", name: "Passphrase group", description: ""})).status === 400
+    && (await call("bob", publicGroup + "/settings", {mode: "passcode"})).status === 400);
   // --- weighted average basis, realized settlement and actual snapshot history
   await call("analyst", "/join", {name: "Analyst"});
   const analyticsMarket = await call("ada", "/markets", {question: "Portfolio test?", description: "", closes_at: closes});
@@ -276,119 +276,22 @@ async function run(): Promise<void> {
     && r.data.transactions.some((t: {event: string; credits: number}) => t.event === "Settlement" && near(t.credits, shares)), r);
   check("portfolio analytics are account-only", (await call(null, "/portfolio")).status === 401);
 
-  // --- voiding settles a market atomically at an equal amount per share
-  const voidId = (await call("ada", "/markets", {...create, outcomes: ["A", "B", "C"]})).data.id;
-  const voidPath = "/markets/" + voidId;
-  const heldVoid = await call("analyst", voidPath + "/trade", {action: "buy", side: "o3", amount: 60});
+  // --- legacy void history is retained, but new void requests do not move funds
+  const cancellable = "/markets/" + (await call("ada", "/markets", {...create, outcomes: ["A", "B", "C"]})).data.id;
+  await call("analyst", cancellable + "/trade", {action: "buy", side: "o3", amount: 60});
   const beforeVoid = (await call("analyst", "/me")).data.user.balance;
-  check("invalid market requires administrator", (await call("analyst", voidPath + "/resolve",
-    {outcome: "void", reason: "Tournament cancelled"})).status === 403);
-  check("void requires a reason", (await call("ada", voidPath + "/resolve", {outcome: "void"})).status === 400);
-  r = await call("ada", voidPath + "/resolve", {outcome: "void", reason: "Tournament cancelled"});
-  check("admin voids once with equal payout", r.status === 200
-    && near((await call("analyst", "/me")).data.user.balance, beforeVoid + heldVoid.data.shares / 3)
-    && (await call("ada", voidPath + "/resolve", {outcome: "o3"})).status === 400, r);
-  r = await call(null, voidPath);
-  check("void market publishes reason without a winner", r.data.market.status === "void"
-    && r.data.market.outcome === null && r.data.market.void_reason === "Tournament cancelled", r);
-  r = await call("analyst", "/portfolio");
-  check("void payout appears in portfolio history", r.data.transactions.some((t: {event: string; credits: number}) =>
-    t.event === "Void settlement" && near(t.credits, heldVoid.data.shares / 3)), r);
-  // --- limit orders reserve assets and fill only when the complete AMM quote fits
-  await call("limit-buyer", "/join", {name: "Limit buyer"});
-  const orderMarket = await call("ada", "/markets", {question: "Will limits fill?", description: "", closes_at: closes});
-  const orderPath = "/markets/" + orderMarket.data.id;
-  r = await call("limit-buyer", orderPath + "/limit-orders", {action: "buy", side: "yes", quantity: 40, limit_price: .4, anonymous: true});
-  const buyOrder = r.data.id;
-  check("out-of-price buy waits and reserves credits", r.status === 200 && r.data.status === "pending" && near(r.data.balance, 984), r);
-  r = await call("limit-buyer", "/portfolio");
-  check("pending order visible to owner without reducing portfolio value", r.status === 200
-    && r.data.pending_orders[0]?.id === buyOrder && near(r.data.reserved, 16) && near(r.data.value, 1000), r);
-  r = await call("ada", `/limit-orders/${buyOrder}/cancel`, {});
-  check("another account cannot cancel limit order", r.status === 404, r);
-  r = await call("limit-buyer", orderPath + "/trade", {action: "buy", side: "no", amount: 990});
-  check("market buy cannot spend reserved credits", r.status === 400, r);
-  await call("cy", orderPath + "/trade", {action: "buy", side: "no", amount: 55});
-  r = await call("limit-buyer", "/portfolio");
-  check("limit buy fills after a price change and consumes actual cost", r.data.pending_orders.length === 0
-    && near(r.data.reserved, 0) && r.data.balance >= 984 && near(r.data.positions[0]?.shares, 40), r);
-  r = await call(null, orderPath);
-  check("automatic limit fill honors anonymity and the price limit", r.data.trades[0]?.name === null
-    && r.data.trades[0]?.credits / 40 <= .4 && r.data.trades[0]?.shares === 40, r);
-  r = await call("limit-buyer", orderPath + "/limit-orders", {action: "sell", side: "yes", quantity: 30, limit_price: .5});
-  const sellOrder = r.data.id;
-  check("pending sell reserves shares", r.status === 200 && r.data.status === "pending", r);
-  r = await call("limit-buyer", orderPath + "/trade", {action: "sell", side: "yes", amount: 15});
-  check("market sell cannot spend reserved shares", r.status === 400, r);
-  r = await call("limit-buyer", `/limit-orders/${sellOrder}/cancel`, {});
-  check("owner can cancel pending order", r.status === 200, r);
-  r = await call("limit-buyer", orderPath + "/trade", {action: "sell", side: "yes", amount: 15});
-  check("cancelling frees reserved shares", r.status === 200 && near(r.data.shares, -15), r);
-  r = await call("limit-buyer", orderPath + "/limit-orders", {action: "buy", side: "yes", quantity: 50, limit_price: .01});
-  check("second limit buy waits before resolution", r.status === 200 && r.data.status === "pending", r);
-  await call("ada", orderPath + "/resolve", {outcome: "no"});
-  r = await call("limit-buyer", "/portfolio");
-  check("settlement releases pending order reservations", r.data.pending_orders.length === 0 && near(r.data.reserved, 0), r);
+  r = await call("ada", cancellable + "/resolve", {outcome: "void", reason: "Tournament cancelled"});
+  check("void requests are rejected without changing market or balance", r.status === 400
+    && (await call(null, cancellable)).data.market.status === "open"
+    && near((await call("analyst", "/me")).data.user.balance, beforeVoid), r);
 
-  // --- depth, price-time priority, and partial fills on a multi-outcome book
+  // --- limit orders were retired
   const makers = ["maker-a", "maker-b", "maker-c"];
-  for (const who of makers) await call(who, "/join", {name: who});
-  const bookMarket = await call("ada", "/markets", {question: '=Final, "preview"', description: "Official results.",
-    closes_at: closes, type: "multi", outcomes: ["=Alpha", "Beta", "Gamma"]});
-  const bookPath = "/markets/" + bookMarket.data.id;
-  for (const who of makers) await call(who, bookPath + "/trade", {action: "buy", side: "o1", amount: 20});
-  const place = (who: string, action: string, quantity: number, limit_price: number, anonymous = false) =>
-    call(who, bookPath + "/limit-orders", {action, side: "o1", quantity, limit_price, anonymous});
-  const expensive = await place("maker-a", "sell", 10, .75);
-  const first = await place("maker-b", "sell", 10, .7, true);
-  const second = await place("maker-c", "sell", 10, .7);
-  check("offers outside the market maker quote rest", [expensive, first, second].every(o => o.data.status === "pending"));
-  await call("limit-buyer", bookPath + "/limit-orders", {side: "o2", action: "buy", quantity: 3, limit_price: .01});
-  const beforeBook = (await call(null, bookPath)).data;
-  check("public depth aggregates by outcome, side and price", JSON.stringify(beforeBook.order_book) === JSON.stringify([
-    {side: "o1", action: "sell", price: .7, quantity: 20}, {side: "o1", action: "sell", price: .75, quantity: 10},
-    {side: "o2", action: "buy", price: .01, quantity: 3},
-  ]), beforeBook.order_book);
-  const fullBook = await fetch(BASE + `/api${bookPath}/orderbook.csv`, {headers: {"X-Dev-Email": "anon"}});
-  const bookCsv = await fullBook.text();
-  check("CSV includes all outcomes and escapes spreadsheet formulas in labels", fullBook.ok
-    && bookCsv.includes(`,"'=Final, ""preview""","'=Alpha",sell,0.7,20,`)
-    && bookCsv.includes(',"Beta",buy,0.01,3,')
-    && !bookCsv.includes("maker-"), bookCsv);
-
-  const buyerBalance = (await call("limit-buyer", "/me")).data.user.balance;
-  const matched = await place("limit-buyer", "buy", 15, .72);
-  check("higher price skips the more expensive maker and buys at the resting price", matched.data.status === "filled"
-    && near(matched.data.filled_quantity, 15) && near(matched.data.balance, buyerBalance - 10.5), matched);
-  const afterBook = (await call(null, bookPath)).data;
-  check("same-price priority fills the earlier order and leaves five shares on the next", afterBook.order_book[0]?.quantity === 5
-    && afterBook.trades[0]?.name === "maker-c" && afterBook.trades[0]?.shares === -5
-    && afterBook.trades[2]?.name === null && afterBook.trades[2]?.shares === -10, afterBook.trades.slice(0, 4));
-  check("peer trade counts volume once and preserves market maker history", near(afterBook.market.volume - beforeBook.market.volume, 10.5)
-    && near(afterBook.market.outcomes[0].price, beforeBook.market.outcomes[0].price)
-    && afterBook.history.length === beforeBook.history.length);
-  const sellerPortfolio = await call("maker-c", "/portfolio");
-  check("portfolio shows only the unfilled shares", sellerPortfolio.data.pending_orders[0]?.id === second.data.id
-    && sellerPortfolio.data.pending_orders[0]?.quantity === 5, sellerPortfolio.data.pending_orders);
-  await call("maker-c", `/limit-orders/${second.data.id}/cancel`, {});
-  check("partial order cancellation removes the remaining level", (await call(null, bookPath)).data.order_book[0]?.price === .75);
-
-  // --- concurrent crossing buys cannot fill the same shares twice
-  const crossingMarket = await call("ada", "/markets", {question: "Do crossing orders fill once?", description: "", closes_at: closes});
-  const crossingPath = "/markets/" + crossingMarket.data.id;
-  const crossingQuote = await call("maker-a", crossingPath + "/trade", {action: "buy", side: "yes", amount: 20});
-  const atQuote = (who: string, action: string, quantity: number) => call(who, crossingPath + "/limit-orders",
-    {action, side: "yes", quantity, limit_price: crossingQuote.data.p_yes});
-  await atQuote("maker-a", "sell", 7);
-  await atQuote("maker-a", "buy", 6);
-  const sameOwner = await call(null, crossingPath);
-  check("orders from the same account do not cross", sameOwner.data.trades.length === 1 && sameOwner.data.order_book.length === 2);
-  const racing = await Promise.all([atQuote("maker-b", "buy", 6), atQuote("maker-c", "buy", 6)]);
-  const racedBook = await call(null, crossingPath);
-  check("concurrent buyers split only the seven shares available", racing.every(trade => trade.status === 200)
-    && racedBook.data.trades.filter((trade: {shares: number}) => trade.shares < 0)
-      .reduce((sold: number, trade: {shares: number}) => sold - trade.shares, 0) === 7
-    && racedBook.data.order_book[0]?.quantity === 11, {racing, book: racedBook.data.order_book});
+  for (const who of [...makers, "limit-buyer"]) await call(who, "/join", {name: who});
+  check("limit order routes are unavailable", (await call("ada", "/markets/1/limit-orders", {})).status === 404
+    && (await call("ada", "/limit-orders/1/cancel", {})).status === 404);
+  check("portfolio has no pending orders or reserved credits", !("pending_orders" in (await call("ada", "/portfolio")).data)
+    && !("reserved" in (await call("ada", "/portfolio")).data));
 
   // --- profile details and photo are optional and follow account privacy
   const adaId = (await call("ada", "/me")).data.user.id;
@@ -462,7 +365,11 @@ async function run(): Promise<void> {
   check("unrated profiles start with 10 reputation points", (await call(null, socialPath)).data.reputation?.score === 10);
   await call("maker-b", ratedPath + "/trade", {action: "buy", side: "yes", amount: 2});
   await call("maker-c", ratedPath + "/trade", {action: "buy", side: "no", amount: 2});
-  check("open markets cannot be rated", (await call("maker-b", votePath, {truthful: true})).status === 409);
+  await call("bob", ratedPath + "/trade", {action: "buy", side: "no", amount: 2});
+  const settlementPath = ratedPath + "/settlement-report";
+  const inaccurate = {reason: "The official result showed that the event did not reach its target.", email_admin: true};
+  check("open markets cannot be rated or reported", (await call("maker-b", votePath, {truthful: true})).status === 409
+    && (await call("maker-c", settlementPath, inaccurate)).status === 409);
   await call("ada", ratedPath + "/resolve", {outcome: "yes"});
   check("only traders other than the creator can vote", (await call("maker-a", votePath, {truthful: true})).status === 409
     && (await call("limit-buyer", votePath, {truthful: true})).status === 409 && (await call(null, votePath, {truthful: true})).status === 401);
@@ -488,6 +395,48 @@ async function run(): Promise<void> {
     && (await call("ada", reportQueue)).data.reports.length === 0
     && !!(await call("maker-a", socialPath)).data.reportable_markets[0]?.reviewed
     && (await call(null, socialPath)).data.reputation?.total === 2);
+
+  // --- trader settlement disputes and optional admin email
+  check("report requires an inaccurate vote", (await call("maker-b", settlementPath, inaccurate)).status === 409
+    && (await call("limit-buyer", settlementPath, inaccurate)).status === 409);
+  r = await call("maker-c", settlementPath, inaccurate);
+  const mailNotice = settlementEmails[0];
+  check("trader requests an email that contains only the admin queue link", r.status === 200 && r.data.email === "sent"
+    && mailNotice?.to.length === 1 && mailNotice.to[0] === "ada@andrew.cmu.edu" && mailNotice.text.includes("/#/admin")
+    && !mailNotice.text.includes(inaccurate.reason), r);
+  check("one report per trader", (await call("maker-c", settlementPath, inaccurate)).status === 409);
+  check("reporter can see pending status only for their own report",
+    (await call("maker-c", ratedPath)).data.reputation_vote?.report_status === "pending"
+    && (await call("maker-b", ratedPath)).data.reputation_vote?.report_status === null);
+  const settlementQueue = "/admin/settlement-reports";
+  r = await call("ada", settlementQueue);
+  const reportId = r.data.reports[0]?.id;
+  check("admin queue includes the market and evidence and is private", r.status === 200
+    && r.data.reports[0]?.market_id === socialMarket.data.id && r.data.reports[0]?.reason === inaccurate.reason
+    && (await call("maker-c", settlementQueue)).status === 403
+    && (await call("maker-c", settlementQueue + "/" + reportId + "/review", {})).status === 403, r);
+  check("admin review dismisses the report and updates the reporter",
+    (await call("ada", settlementQueue + "/" + reportId + "/review", {})).status === 200
+    && (await call("ada", settlementQueue)).data.reports.length === 0
+    && (await call("maker-c", ratedPath)).data.reputation_vote?.report_status === "reviewed");
+  await call("bob", votePath, {truthful: false});
+  r = await call("bob", settlementPath, inaccurate);
+  check("another report queues without repeating the recent admin email", r.status === 200
+    && r.data.email === "recently_requested" && settlementEmails.length === 1
+    && (await call("bob", ratedPath)).data.reputation_vote?.report_status === "pending", r);
+
+  const privateDispute = "/markets/" + (await call("bob", "/markets",
+    {question: "Private disputed market?", description: "Use the published result.", closes_at: closes, group_id: gid})).data.id;
+  await call("cy", privateDispute + "/trade", {action: "buy", side: "no", amount: 12});
+  await call("bob", privateDispute + "/resolve", {outcome: "yes"});
+  await call("cy", privateDispute + "/reputation-vote", {truthful: false});
+  rejectSettlementEmails = true;
+  r = await call("cy", privateDispute + "/settlement-report", inaccurate);
+  check("private market report survives email failure and sends no private content", r.status === 200 && r.data.email === "unavailable"
+    && !settlementEmails.at(-1)?.text.includes("Private disputed market?")
+    && (await call("ada", settlementQueue)).data.reports.some((report: {question: string}) => report.question === "Private disputed market?")
+    && (await call("maker-a", privateDispute + "/settlement-report", inaccurate)).status === 409, r);
+  rejectSettlementEmails = false;
 
   // --- chat rooms and membership checks
   const general = "/chat/general", groupChat = `/chat/${gid}`, publicChat = publicGroup.replace("/groups/", "/chat/");
@@ -522,5 +471,6 @@ async function run(): Promise<void> {
 
 try { await run(); } catch (e) { failed++; console.error(e instanceof Error ? e.stack : e); }
 stop();
+mail.close();
 console.log(`${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

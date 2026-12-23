@@ -95,6 +95,13 @@ CREATE TABLE IF NOT EXISTS reputation_votes (
 CREATE TABLE IF NOT EXISTS reputation_reports (
     market_id INTEGER PRIMARY KEY REFERENCES markets (id) ON DELETE CASCADE,
     reason TEXT NOT NULL, created REAL NOT NULL, reviewed REAL);
+CREATE TABLE IF NOT EXISTS settlement_reports (
+    id INTEGER PRIMARY KEY,
+    market_id INTEGER NOT NULL REFERENCES markets (id),
+    reporter_id INTEGER NOT NULL REFERENCES users (id),
+    reason TEXT NOT NULL, created REAL NOT NULL, reviewed REAL,
+    email_requested INTEGER NOT NULL DEFAULT 0 CHECK (email_requested IN (0, 1)),
+    UNIQUE (market_id, reporter_id));
 CREATE TABLE IF NOT EXISTS chat_messages (
     id INTEGER PRIMARY KEY,
     group_id INTEGER REFERENCES groups (id) ON DELETE CASCADE,

@@ -1,7 +1,7 @@
 // Cauldet: a tiny in-game-credit prediction market on Cloudflare Workers + D1.
 // Anyone with a link can look. To join and trade you sign in at /login, which Cloudflare Access
 // guards: it makes each visitor prove they own a CMU email. There are no passwords here.
-// The first person to join becomes the admin, who resolves markets.
+// Admin access comes from the configured Andrew IDs.
 
 import {applyExecutions, positionKey, type Basis, type Execution} from "./portfolio.ts";
 import {cardPng, type Card} from "./card.ts";
@@ -35,11 +35,11 @@ interface MarketRow {
 }
 
 /** What GROUP_SELECT returns. */
-type GroupMode = "public" | "private" | "invite" | "passcode";
+type GroupMode = "public" | "private" | "invite";
 interface GroupRow {
   id: number; name: string; description: string; is_private: number; owner_id: number; invite_code: string;
   owner: string; members: number; markets: number; is_member: number;
-  mode: GroupMode; invite_active: number; passcode_hash: string | null; access_version: number;
+  mode: GroupMode; invite_active: number; access_version: number;
 }
 
 interface Ranked { id: number; name: string; balance: number; net_worth: number; }
@@ -188,6 +188,11 @@ async function identify(request: Request, env: Env, domain: string): Promise<str
 const userJson = (u: UserRow) => ({id: u.id, name: u.name, email: u.email, balance: u.balance, is_admin: !!u.is_admin,
                         notify: u.notify !== 0, anonymous_mode: u.anonymous_mode !== 0});
 
+function isConfiguredAdmin(env: Env, email: string | null): boolean {
+  const id = email?.match(/^([^@]+)@andrew\.cmu\.edu$/)?.[1];
+  return !!id && (env.ADMIN_ANDREW_IDS ?? "").toLowerCase().split(/[\s,]+/).includes(id);
+}
+
 function marketJson(m: MarketRow) {
   const outcomes = options(m);
   const values = prices(m.b, outcomes);
@@ -212,34 +217,16 @@ FROM markets m JOIN users u ON u.id = m.creator_id LEFT JOIN groups g ON g.id = 
 
 // True for markets this person may see: campus-wide ones, ones in public groups,
 // and ones in private groups they belong to. Takes one bound value, the user id.
-const visibleTo = (user: "?" | "o.user_id") => `(m.group_id IS NULL OR g.is_private = 0 OR EXISTS
+const visibleTo = (user: "?" | "?2") => `(m.group_id IS NULL OR g.is_private = 0 OR EXISTS
   (SELECT 1 FROM group_members gm WHERE gm.group_id = m.group_id AND gm.user_id = ${user}))`;
 const VISIBLE = visibleTo("?");
 const PUBLIC_SETTLEMENT = `m.status <> 'open' AND (m.group_id IS NULL OR g.is_private = 0)`;
-const CAN_RATE = `${PUBLIC_SETTLEMENT} AND ?2 <> m.creator_id AND EXISTS
+const CAN_RATE = `m.status = 'resolved' AND ${visibleTo("?2")} AND ?2 <> m.creator_id AND EXISTS
   (SELECT 1 FROM trades WHERE user_id = ?2 AND market_id = m.id)`;
 
-const ACTIVE_ORDER = `o.status = 'pending' AND m.status = 'open' AND m.closes_at > unixepoch('subsec')`;
-const ORDER_VISIBLE = visibleTo("o.user_id");
-const ORDER_REMAINING = "(o.quantity - o.filled_quantity)";
-const RESERVED_CREDITS = `(SELECT COALESCE(SUM(${ORDER_REMAINING} * o.limit_price), 0)
-  FROM limit_orders o JOIN markets m ON m.id = o.market_id
-  WHERE o.user_id = users.id AND o.action = 'buy' AND ${ACTIVE_ORDER})`;
-
-function availableBalance(db: D1Database, uid: number) {
-  return db.prepare(`SELECT MAX(0, balance - ${RESERVED_CREDITS}) AS balance FROM users WHERE id = ?`)
-    .bind(uid).first<number>("balance");
-}
-
 function creditGuard(db: D1Database, uid: number, credits: number) {
-  return db.prepare(`INSERT INTO guard (ok) SELECT NULL FROM users
-    WHERE id = ? AND balance - ${RESERVED_CREDITS} + 1e-9 < ?`).bind(uid, credits);
-}
-
-function reservedSells(db: D1Database, uid: number, mid: number) {
-  return db.prepare(`SELECT o.side, SUM(${ORDER_REMAINING}) AS shares FROM limit_orders o
-    JOIN markets m ON m.id = o.market_id WHERE o.user_id = ? AND o.market_id = ?
-    AND o.action = 'sell' AND ${ACTIVE_ORDER} GROUP BY o.side`).bind(uid, mid);
+  return db.prepare("INSERT INTO guard (ok) SELECT NULL FROM users WHERE id = ? AND balance + 1e-9 < ?")
+    .bind(uid, credits);
 }
 
 const uidOf = (ctx: Ctx): number => ctx.user ? ctx.user.id : -1;
@@ -300,8 +287,8 @@ async function join(ctx: Ctx, data: Body) {
   try {
     await ctx.db.prepare(
       `INSERT INTO users (email, name, balance, is_admin, created, unsub_token)
-       VALUES (?, ?, ?, (SELECT COUNT(*) = 0 FROM users), ?, lower(hex(randomblob(16))))`)
-      .bind(ctx.email, name, START_BALANCE, now()).run();
+       VALUES (?, ?, ?, ?, ?, lower(hex(randomblob(16))))`)
+      .bind(ctx.email, name, START_BALANCE, Number(isConfiguredAdmin(ctx.env, ctx.email)), now()).run();
   } catch (e) {
     if (messageOf(e).includes("UNIQUE")) throw new ApiError(409, "You already have an account.");
     throw e;
@@ -314,7 +301,7 @@ async function join(ctx: Ctx, data: Body) {
 async function me(ctx: Ctx) {
   const avatar = ctx.user && await ctx.db.prepare("SELECT avatar IS NOT NULL AS present FROM profiles WHERE user_id = ?")
     .bind(ctx.user.id).first<number>("present");
-  return {user: ctx.user ? userJson({...ctx.user, balance: await availableBalance(ctx.db, ctx.user.id) ?? 0}) : null,
+  return {user: ctx.user ? userJson(ctx.user) : null,
     email: ctx.email, has_avatar: !!avatar};
 }
 
@@ -326,7 +313,7 @@ async function listMarkets(ctx: Ctx) {
 
 async function marketDetail(ctx: Ctx, id: number) {
   const uid = uidOf(ctx), db = ctx.db;
-  const [record, hist, recent, pos, reserved, balance, levels, vote] = await db.batch<MarketRow & BookLevel & Record<string, unknown>>([
+  const [record, hist, recent, pos, balance, vote] = await db.batch<MarketRow & Record<string, unknown>>([
     visibleMarket(db, id, uid),
     db.prepare(`SELECT ts, p, prices_json FROM (SELECT id, ts, p_yes_after AS p, prices_after_json AS prices_json FROM trades WHERE market_id = ? AND peer = 0
                ORDER BY id DESC LIMIT 1001) ORDER BY id`).bind(id),
@@ -334,11 +321,11 @@ async function marketDetail(ctx: Ctx, id: number) {
                t.anonymous, t.side, t.shares, t.credits, t.ts FROM trades t
                JOIN users u ON u.id = t.user_id WHERE t.market_id = ? ORDER BY t.id DESC LIMIT 20`).bind(id),
     db.prepare(`SELECT outcome_id, shares FROM (${POSITION_SELECT}) WHERE market_id = ? AND user_id = ?`).bind(id, uid),
-    reservedSells(db, uid, id),
-    db.prepare(`SELECT MAX(0, balance - ${RESERVED_CREDITS}) AS balance FROM users WHERE id = ?`).bind(uid),
-    bookLevels(db, id),
-    db.prepare(`SELECT v.truthful FROM markets m LEFT JOIN groups g ON g.id = m.group_id
+    db.prepare("SELECT balance FROM users WHERE id = ?").bind(uid),
+    db.prepare(`SELECT v.truthful, CASE WHEN r.reviewed IS NOT NULL THEN 'reviewed' WHEN r.id IS NOT NULL THEN 'pending' END AS report_status
+      FROM markets m LEFT JOIN groups g ON g.id = m.group_id
       LEFT JOIN reputation_votes v ON v.market_id = m.id AND v.voter_id = ?2
+      LEFT JOIN settlement_reports r ON r.market_id = m.id AND r.reporter_id = ?2
       WHERE m.id = ?1 AND ${CAN_RATE}`).bind(id, uid),
   ]);
   const m = record!.results[0];
@@ -357,48 +344,11 @@ async function marketDetail(ctx: Ctx, id: number) {
       })),
     ],
     trades: recent!.results,
-    order_book: levels!.results,
     reputation_vote: vote!.results[0] ?? null,
     position: {yes: 0, no: 0, ...held},
     available_balance: balance!.results[0]?.balance ?? null,
-    available_position: Object.fromEntries(market.outcomes.map(o => [o.id,
-      Math.max(0, (held[o.id] ?? 0) - Number(reserved!.results.find(r => r.side === o.id)?.shares ?? 0))])),
+
   };
-}
-
-type BookLevel = {side: string; action: "buy" | "sell"; price: number; quantity: number};
-
-function bookLevels(db: D1Database, id: number) {
-  return db.prepare(`SELECT o.side, o.action, o.limit_price AS price, SUM(${ORDER_REMAINING}) AS quantity
-    FROM limit_orders o JOIN markets m ON m.id = o.market_id LEFT JOIN groups g ON g.id = m.group_id
-    WHERE o.market_id = ? AND ${ACTIVE_ORDER} AND ${ORDER_VISIBLE}
-    GROUP BY o.side, o.action, o.limit_price
-    ORDER BY o.side, o.action, CASE WHEN o.action = 'buy' THEN -o.limit_price ELSE o.limit_price END`).bind(id);
-}
-
-function csvText(value: string) {
-  const safe = /^[\s\p{Cf}]*[=+@-]|^[\t\r\n]/u.test(value) ? "'" + value : value;
-  return '"' + safe.replaceAll('"', '""') + '"';
-}
-
-async function exportOrderBook(ctx: Ctx, id: number): Promise<Response> {
-  const [record, book] = await ctx.db.batch<MarketRow & BookLevel>([
-    visibleMarket(ctx.db, id, uidOf(ctx)), bookLevels(ctx.db, id),
-  ]);
-  const m = record!.results[0];
-  if (!m) throw new ApiError(404, "No such market.");
-  const snapshot = new Date().toISOString();
-  const names = new Map(options(m).map(o => [o.id, csvText(o.name)]));
-  const name = csvText(m.question);
-  const csv = ["market_id,market_name,outcome,order_side,price,available_quantity,snapshot_timestamp",
-    ...book!.results.map(o => [id, name, names.get(o.side), o.action, o.price, o.quantity, snapshot].join(",")), ""].join("\r\n");
-  return new Response(csv, {headers: {
-    "Content-Type": "text/csv; charset=utf-8",
-    "Content-Disposition": `attachment; filename="market-${id}-orderbook-${snapshot.slice(0, 10)}.csv"`,
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
-    "X-Snapshot-Timestamp": snapshot,
-  }});
 }
 
 async function createMarket(ctx: Ctx, data: Body) {
@@ -457,13 +407,11 @@ async function trade(ctx: Ctx, id: number, data: Body) {
     if (!choice) throw new ApiError(400, "Unknown outcome.");
     const values = prices(m.b, outcomes), price = values[index]!;
     const limits = tradeLimits(m.b, values, index);
-    const [userRow, pos, reserved] = await db.batch<{balance: number; side: string} & MarketPosition>([
-      db.prepare(`SELECT balance - ${RESERVED_CREDITS} AS balance FROM users WHERE id = ?`).bind(uid), positionsFor(db, m, uid),
-      reservedSells(db, uid, id),
-    ]);
+    const [userRow, pos] = await db.batch<{balance: number} & MarketPosition>([
+      db.prepare("SELECT balance FROM users WHERE id = ?").bind(uid), positionsFor(db, m, uid),
+      ]);
     const balance = userRow!.results[0]?.balance ?? 0;
-    const held = Math.max(0, (pos!.results.find(row => row.outcome_id === side)?.shares ?? 0)
-      - (reserved!.results.find(row => row.side === side)?.shares ?? 0));
+    const held = pos!.results.find(row => row.outcome_id === side)?.shares ?? 0;
 
     let shares: number, credits: number;
     if (action === "buy") {
@@ -484,12 +432,11 @@ async function trade(ctx: Ctx, id: number, data: Body) {
       unspent: action === "buy" ? Math.max(0, amount - credits) : 0,
       unsold: action === "sell" ? Math.max(0, amount + shares) : 0};
   });
-  await processLimitOrders(ctx, id);
-  return {...fill, balance: await availableBalance(db, uid) ?? 0};
+  return {...fill, balance: await db.prepare("SELECT balance FROM users WHERE id = ?").bind(uid).first<number>("balance") ?? 0};
 }
 
 async function executeFill(db: D1Database, m: MarketRow, uid: number, side: string, shares: number,
-                           credits: number, anonymous: boolean, outcomes: Outcome[], index: number, order?: LimitOrder) {
+                           credits: number, anonymous: boolean, outcomes: Outcome[], index: number) {
   const id = m.id;
   outcomes[index]!.quantity += shares;
   const after = prices(m.b, outcomes);
@@ -499,7 +446,6 @@ async function executeFill(db: D1Database, m: MarketRow, uid: number, side: stri
       .bind(outcomes[0]!.quantity, outcomes[1]!.quantity, id);
   await db.batch([
     guard(db, id, m.version, uid, true),
-    ...(order ? orderFill(db, order, Math.abs(shares)) : []),
     ...executionWrites(db, m, uid, side, shares, credits, anonymous, after, now()),
     marketWrite,
   ]);
@@ -507,7 +453,7 @@ async function executeFill(db: D1Database, m: MarketRow, uid: number, side: stri
 }
 
 function executionWrites(db: D1Database, m: MarketRow, uid: number, side: string, shares: number, credits: number,
-                         anonymous: boolean, pricesAfter: number[], ts: number, peer = false) {
+                         anonymous: boolean, pricesAfter: number[], ts: number) {
   const id = m.id;
   const positionWrites = m.outcomes_json ? [
     db.prepare(`INSERT INTO outcome_positions (user_id, market_id, outcome_id, shares)
@@ -522,149 +468,17 @@ function executionWrites(db: D1Database, m: MarketRow, uid: number, side: string
     ...(credits > 0 ? [creditGuard(db, uid, credits)] : []),
     db.prepare("UPDATE users SET balance = balance - ? WHERE id = ?").bind(credits, uid),
     ...positionWrites,
-    db.prepare(`INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts, anonymous, prices_after_json, peer)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    db.prepare(`INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts, anonymous, prices_after_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .bind(uid, id, side, shares, credits, m.outcomes_json ? 0 : pricesAfter[0]!, ts, Number(anonymous),
-        m.outcomes_json ? JSON.stringify(pricesAfter) : null, Number(peer)),
+        m.outcomes_json ? JSON.stringify(pricesAfter) : null),
   ];
-}
-
-type LimitOrder = {
-  id: number; user_id: number; side: string; action: "buy" | "sell"; quantity: number; remaining: number;
-  limit_price: number; anonymous: number;
-};
-
-function orderFill(db: D1Database, order: LimitOrder, shares: number) {
-  const remaining = order.remaining - shares;
-  return [
-    db.prepare("INSERT INTO guard (ok) SELECT NULL WHERE NOT EXISTS (SELECT 1 FROM limit_orders WHERE id = ? AND status = 'pending')")
-      .bind(order.id),
-    db.prepare("UPDATE limit_orders SET filled_quantity = ?, status = ? WHERE id = ?")
-      .bind(order.quantity - remaining, remaining === 0 ? "filled" : "pending", order.id),
-  ];
-}
-
-async function matchOrders(db: D1Database, m: MarketRow, first: LimitOrder, second: LimitOrder, quotes: number[]) {
-  const buyer = first.action === "buy" ? first : second;
-  const seller = first.action === "sell" ? first : second;
-  const shares = Math.min(buyer.remaining, seller.remaining);
-  const credits = shares * first.limit_price;
-  const ts = now();
-  await db.batch([
-    guard(db, m.id, m.version, buyer.user_id, true),
-    guard(db, m.id, m.version, seller.user_id, true),
-    ...orderFill(db, buyer, shares), ...orderFill(db, seller, shares),
-    ...executionWrites(db, m, buyer.user_id, buyer.side, shares, credits, !!buyer.anonymous, quotes, ts, true),
-    ...executionWrites(db, m, seller.user_id, seller.side, -shares, -credits, !!seller.anonymous, quotes, ts, true),
-    db.prepare("UPDATE markets SET version = version + 1 WHERE id = ?").bind(m.id),
-  ]);
-}
-
-async function placeLimitOrder(ctx: Ctx, id: number, data: Body) {
-  const {db} = ctx, user = account(ctx);
-  const {side, action, anonymous} = data;
-  if (typeof side !== "string" || (action !== "buy" && action !== "sell")
-      || (anonymous !== undefined && typeof anonymous !== "boolean")) throw new ApiError(400, "Bad limit order.");
-  const quantity = numberField(data, "quantity", "Quantity");
-  const limit = numberField(data, "limit_price", "Limit price");
-  if (quantity < .01 || limit < .01 || limit > .99) {
-    throw new ApiError(400, "Use at least 0.01 shares and a limit from 0.01 to 0.99 credits.");
-  }
-
-  const order = await withRetry(async () => {
-    const m = await getMarket(db, id, user.id);
-    if (m.status !== "open" || m.closes_at <= now()) throw new ApiError(400, "Trading has closed on this market.");
-    if (!options(m).some(o => o.id === side)) throw new ApiError(400, "Unknown outcome.");
-    const locks = [];
-    if (action === "buy") {
-      const required = quantity * limit;
-      if (required > (await availableBalance(db, user.id) ?? 0) + 1e-9) {
-        throw new ApiError(400, "You don't have enough available credits for this order.");
-      }
-      locks.push(creditGuard(db, user.id, required));
-    } else {
-      const [positions, reserved] = await db.batch<MarketPosition & {side: string}>([
-        positionsFor(db, m, user.id), reservedSells(db, user.id, id),
-      ]);
-      const held = positions!.results.find(p => p.outcome_id === side)?.shares ?? 0;
-      const locked = reserved!.results.find(p => p.side === side)?.shares ?? 0;
-      if (quantity > held - locked + 1e-9) throw new ApiError(400, "You don't have enough available shares for this order.");
-    }
-    const writes = await db.batch([
-      guard(db, id, m.version, user.id, true),
-      ...locks,
-      db.prepare(`INSERT INTO limit_orders (user_id, market_id, side, action, quantity, limit_price, anonymous)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`).bind(user.id, id, side, action, quantity, limit, Number(anonymous ?? !!user.anonymous_mode)),
-      db.prepare("UPDATE markets SET version = version + 1 WHERE id = ?").bind(id),
-    ]);
-    return writes.at(-2)!.meta.last_row_id;
-  });
-  await processLimitOrders(ctx, id);
-  const current = await db.prepare("SELECT status, filled_quantity FROM limit_orders WHERE id = ?")
-    .bind(order).first<{status: string; filled_quantity: number}>();
-  return {id: order, ...current, balance: await availableBalance(db, user.id) ?? 0};
-}
-
-async function cancelLimitOrder(ctx: Ctx, id: number) {
-  const {db} = ctx, uid = account(ctx).id;
-  const cancelled = await db.prepare("UPDATE limit_orders SET status = 'cancelled' WHERE id = ? AND user_id = ? AND status = 'pending'")
-    .bind(id, uid).run();
-  if (!cancelled.meta.changes) throw new ApiError(404, "No pending order found.");
-  return {balance: await availableBalance(db, uid) ?? 0};
-}
-
-async function processLimitOrders(ctx: Ctx, id: number) {
-  try {
-    const {db} = ctx;
-    const fillNext = () => withRetry(async () => {
-      const [market, queue] = await db.batch<MarketRow & LimitOrder>([
-        db.prepare(MARKET_SELECT + " WHERE m.id = ?").bind(id),
-        db.prepare(`SELECT o.*, ${ORDER_REMAINING} AS remaining FROM limit_orders o JOIN markets m ON m.id = o.market_id
-          LEFT JOIN groups g ON g.id = m.group_id WHERE o.market_id = ? AND ${ACTIVE_ORDER} AND ${ORDER_VISIBLE}
-          ORDER BY o.id`).bind(id),
-      ]);
-      const m = market!.results[0];
-      if (!m || !queue!.results.length) return false;
-      const outcomes = options(m);
-      const values = prices(m.b, outcomes);
-      const bids = queue!.results.filter(o => o.action === "buy").sort((a, b) => b.limit_price - a.limit_price || a.id - b.id);
-      const asks = queue!.results.filter(o => o.action === "sell").sort((a, b) => a.limit_price - b.limit_price || a.id - b.id);
-      for (const taker of queue!.results) {
-        const buy = taker.action === "buy";
-        for (const maker of buy ? asks : bids) {
-          if (buy ? maker.limit_price > taker.limit_price : maker.limit_price < taker.limit_price) break;
-          if (maker.side !== taker.side || maker.id >= taker.id || maker.user_id === taker.user_id) continue;
-          await matchOrders(db, m, maker, taker, values);
-          return true;
-        }
-      }
-      for (const order of queue!.results) {
-        const index = outcomes.findIndex(o => o.id === order.side);
-        const shares = order.action === "buy" ? order.remaining : -order.remaining;
-        const limits = tradeLimits(m.b, values, index);
-        const credits = tradeCost(m.b, values[index]!, shares);
-        if (shares > 0 ? !Number.isFinite(credits) || credits > limits.buyCredits : -shares > limits.sellShares) continue;
-        const quoted = outcomes.map((o, i) => i === index ? {...o, quantity: o.quantity + shares} : o);
-        const lastPrice = prices(m.b, quoted)[index]!;
-        if (shares > 0 ? lastPrice > order.limit_price : lastPrice < order.limit_price) continue;
-        await executeFill(db, m, order.user_id, order.side, shares, credits, !!order.anonymous, outcomes, index, order);
-        return true;
-      }
-      return false;
-    });
-    while (await fillNext()) { /* Every fill changes the quote for the next order. */ }
-  } catch (e) {
-    // The initiating trade/order is already committed. A later price update can retry the queue.
-    console.error("limit order execution:", errorText(e));
-  }
 }
 
 async function resolve(ctx: Ctx, id: number, data: Body) {
   const {db} = ctx, user = account(ctx);
   const outcome = data.outcome;
   if (typeof outcome !== "string") throw new ApiError(400, "Choose a winning outcome.");
-  const isVoid = outcome === "void";
-  const reason = isVoid ? textField(data, "reason", 1, 500, "Void reason") : null;
   return withRetry(async () => {
     const m = await getMarket(db, id, user.id);
     // The admin resolves campus-wide markets; a group's owner can also resolve that group's markets.
@@ -673,17 +487,17 @@ async function resolve(ctx: Ctx, id: number, data: Body) {
     }
     if (m.status !== "open") throw new ApiError(400, "Already resolved.");
     const choices = options(m);
-    if (!isVoid && !choices.some(o => o.id === outcome)) throw new ApiError(400, "Unknown outcome.");
+    if (!choices.some(o => o.id === outcome)) throw new ApiError(400, "Unknown outcome.");
     const payout = db.prepare(`WITH amounts AS (
-      SELECT user_id, SUM(shares * CASE WHEN ?2 THEN 1.0 / ?3 WHEN outcome_id = ?4 THEN 1 ELSE 0 END) AS credits
+      SELECT user_id, SUM(shares * CASE WHEN outcome_id = ?2 THEN 1 ELSE 0 END) AS credits
       FROM (${POSITION_SELECT}) WHERE market_id = ?1 GROUP BY user_id
       ) UPDATE users SET balance = balance + (SELECT credits FROM amounts WHERE user_id = users.id)
-        WHERE id IN (SELECT user_id FROM amounts)`).bind(id, Number(isVoid), choices.length, outcome);
+        WHERE id IN (SELECT user_id FROM amounts)`).bind(id, outcome);
     await db.batch([
       guard(db, id, m.version, user.id),
       payout,
-      db.prepare("UPDATE markets SET status = ?, outcome = ?, void_reason = ?, resolved_at = ?, version = version + 1 WHERE id = ?")
-        .bind(isVoid ? "void" : "resolved", isVoid ? null : outcome, reason, now(), id),
+      db.prepare("UPDATE markets SET status = 'resolved', outcome = ?, resolved_at = ?, version = version + 1 WHERE id = ?")
+        .bind(outcome, now(), id),
     ]);
     ctx.later(notifyResolved(ctx.env, ctx.db, id));
     return {ok: true};
@@ -712,11 +526,11 @@ function valuePosition(row: Held) {
 type PortfolioSnapshot = {ts: number; value: number; pnl: number};
 async function portfolio(ctx: Ctx) {
   const uid = account(ctx).id, db = ctx.db;
-  const [cash, positions, checkpoint, executions, recent, saved, orders] = await db.batch<
-    Held & Execution & PortfolioSnapshot & LimitOrder & {balance: number; reserved_credits: number; visible: number; last_trade: number;
+  const [cash, positions, checkpoint, executions, recent, saved] = await db.batch<
+    Held & Execution & PortfolioSnapshot & {balance: number; visible: number; last_trade: number;
     realized_sales: number; positions_json: string; label: string | null; outcome_name: string | null; event: string}
   >([
-    db.prepare(`SELECT balance, ${RESERVED_CREDITS} AS reserved_credits FROM users WHERE id = ?`).bind(uid),
+    db.prepare("SELECT balance FROM users WHERE id = ?").bind(uid),
     db.prepare(`SELECT p.*, m.id, m.question, m.status, m.outcome, m.b, m.q_yes, m.q_no, m.outcomes_json,
         ${VISIBLE} AS visible
       FROM (${POSITION_SELECT}) p JOIN markets m ON m.id = p.market_id LEFT JOIN groups g ON g.id = m.group_id
@@ -738,9 +552,6 @@ async function portfolio(ctx: Ctx) {
       WHERE p.user_id = ? AND m.status <> 'open' GROUP BY m.id
       ) ORDER BY ts DESC LIMIT 50`).bind(uid, uid, uid, uid, uid),
     db.prepare("SELECT ts, value, pnl FROM portfolio_snapshots WHERE user_id = ? ORDER BY day").bind(uid),
-    db.prepare(`SELECT o.*, ${ORDER_REMAINING} AS remaining, m.question, m.outcomes_json, m.q_yes, m.q_no, ${VISIBLE} AS visible
-      FROM limit_orders o JOIN markets m ON m.id = o.market_id LEFT JOIN groups g ON g.id = m.group_id
-      WHERE o.user_id = ? AND ${ACTIVE_ORDER} ORDER BY o.id DESC`).bind(uid, uid),
   ]);
   const ts = now();
   const old = checkpoint!.results[0];
@@ -775,13 +586,7 @@ async function portfolio(ctx: Ctx) {
     .bind(uid, basis.lastTrade, basis.realizedSales, JSON.stringify(basis.positions)));
   await db.batch(writes);
 
-  const reserved = cash!.results[0]!.reserved_credits;
-  return {positions: valued, balance: Math.max(0, balance - reserved), reserved, holdings, value, realized, unrealized, pnl,
-    pending_orders: orders!.results.map(o => ({
-      id: o.id, action: o.action, quantity: o.remaining, limit_price: o.limit_price, anonymous: !!o.anonymous,
-      market_id: o.visible ? o.market_id : null, question: o.visible ? o.question : "Restricted market",
-      outcome: o.visible ? options(o).find(outcome => outcome.id === o.side)?.name : "Restricted outcome",
-    })),
+  return {positions: valued, balance, holdings, value, realized, unrealized, pnl,
     return_percent: 100 * pnl / START_BALANCE, starting_credit: START_BALANCE,
     other_credits: value - START_BALANCE - pnl, transactions: recent!.results,
     history: [...saved!.results.filter(point => Math.floor(point.ts / 86400) !== day), snapshot]};
@@ -911,7 +716,7 @@ async function saveSettings(ctx: Ctx, data: Body) {
     .bind(notify === undefined ? null : Number(notify), anonymous_mode === undefined ? null : Number(anonymous_mode), user.id)
     .first<UserRow>();
   if (!updated) throw new ApiError(404, "No such account.");
-  return {user: userJson({...updated, balance: await availableBalance(ctx.db, user.id) ?? 0})};
+  return {user: userJson(updated)};
 }
 
 const PROFILE_VISIBLE = "u.id = ? AND (u.anonymous_mode = 0 OR u.id = ?)";
@@ -966,6 +771,55 @@ async function rateSettlement(ctx: Ctx, id: number, data: Body) {
     ON CONFLICT (market_id, voter_id) DO NOTHING`).bind(id, uid, Number(data.truthful)).run();
   if (!result.meta.changes) throw new ApiError(409, "This market is unavailable for voting or you have already voted.");
   return {truthful: Number(data.truthful)};
+}
+
+async function reportSettlement(ctx: Ctx, id: number, data: Body) {
+  const uid = account(ctx).id, reason = textField(data, "reason", 10, 1000, "Explanation"), ts = now();
+  if (typeof data.email_admin !== "boolean") throw new ApiError(400, "Choose whether to email the admin.");
+  const saved = await ctx.db.prepare(`INSERT INTO settlement_reports (market_id, reporter_id, reason, created, email_requested)
+    SELECT m.id, ?2, ?3, ?4, (?5 AND NOT EXISTS (
+      SELECT 1 FROM settlement_reports WHERE market_id = m.id AND email_requested = 1 AND created > ?4 - 3600
+    ))
+    FROM markets m LEFT JOIN groups g ON g.id = m.group_id
+    WHERE m.id = ?1 AND ${CAN_RATE} AND EXISTS (
+      SELECT 1 FROM reputation_votes WHERE market_id = m.id AND voter_id = ?2 AND truthful = 0
+    )
+    ON CONFLICT (market_id, reporter_id) DO NOTHING RETURNING email_requested`)
+    .bind(id, uid, reason, ts, Number(data.email_admin && mailReady(ctx.env))).first<number>("email_requested");
+  if (saved === null) throw new ApiError(409, "Vote inaccurate before reporting. Each trader can submit one report per market.");
+  if (!data.email_admin) return {email: "not_requested"};
+  if (!mailReady(ctx.env)) return {email: "unavailable"};
+  if (!saved) return {email: "recently_requested"};
+  try {
+    const {results} = await ctx.db.prepare("SELECT email, unsub_token FROM users WHERE notify = 1 AND unsub_token IS NOT NULL")
+      .all<{email: string; unsub_token: string}>();
+    const result = await sendEmails(ctx.env, results.filter(admin => isConfiguredAdmin(ctx.env, admin.email)).map(admin => ({
+      to: admin.email, token: admin.unsub_token, subject: "Cauldet settlement report",
+      heading: "A trader requested a settlement review", lines: [],
+      link: `${site(ctx.env)}/#/admin`, linkText: "Open the admin review queue",
+    })));
+    if (result.sent > 0) return {email: "sent"};
+  } catch (e) {
+    console.error("settlement report email:", errorText(e));
+  }
+  return {email: "unavailable"};
+}
+
+async function settlementReports(ctx: Ctx) {
+  if (!account(ctx).is_admin) throw new ApiError(403, "Only the admin can see this.");
+  const {results} = await ctx.db.prepare(`SELECT r.id, r.market_id, r.reason, r.created, m.question, m.description,
+    m.outcome, m.outcomes_json, m.q_yes, m.q_no, u.name
+    FROM settlement_reports r JOIN markets m ON m.id = r.market_id JOIN users u ON u.id = r.reporter_id
+    WHERE r.reviewed IS NULL ORDER BY r.created, r.id`).all<MarketRow & {market_id: number; reason: string; name: string}>();
+  return {reports: results.map(r => ({id: r.id, market_id: r.market_id, reason: r.reason, created: r.created,
+    question: r.question, criteria: r.description, outcome: outcomeName(r, r.outcome), name: r.name}))};
+}
+
+async function reviewSettlementReport(ctx: Ctx, id: number) {
+  if (!account(ctx).is_admin) throw new ApiError(403, "Only the admin can review reports.");
+  const result = await ctx.db.prepare("UPDATE settlement_reports SET reviewed = ? WHERE id = ? AND reviewed IS NULL").bind(now(), id).run();
+  if (!result.meta.changes) throw new ApiError(404, "No open report found.");
+  return {ok: true};
 }
 
 async function reportReputation(ctx: Ctx, id: number, data: Body) {
@@ -1175,7 +1029,7 @@ async function adminUsers(ctx: Ctx) {
             (SELECT COUNT(*) FROM group_members gm WHERE gm.user_id = u.id) AS groups
      FROM users u ORDER BY u.created`).all<Row>(), await ranking(ctx.db, true)];
   const worth = new Map(board.map(r => [r.id, r]));
-  return {mail_ready: mailReady(ctx.env), users: results.map(u => ({...u, is_admin: !!u.is_admin, notify: u.notify !== 0,
+  return {mail_ready: mailReady(ctx.env), users: results.map(u => ({...u, is_admin: isConfiguredAdmin(ctx.env, u.email), notify: u.notify !== 0,
     balance: worth.get(u.id)?.balance ?? 0, net_worth: worth.get(u.id)?.net_worth ?? 0}))};
 }
 
@@ -1198,21 +1052,6 @@ const randomHex = (bytes: number): string =>
   Array.from(crypto.getRandomValues(new Uint8Array(bytes)), octet => octet.toString(16).padStart(2, "0")).join("");
 const inviteCode = () => "t" + randomHex(24);
 
-async function hashPasscode(passcode: string, salt = randomHex(16)): Promise<string> {
-  const encoder = new TextEncoder();
-  const key = await crypto.subtle.importKey("raw", encoder.encode(passcode), "PBKDF2", false, ["deriveBits"]);
-  // Keep the work factor within Workers' Web Crypto limit and require a long passphrase.
-  const result = await crypto.subtle.deriveBits({
-    name: "PBKDF2", hash: "SHA-256", iterations: 100_000, salt: encoder.encode(salt),
-  }, key, 256);
-  return salt + ":" + btoa(String.fromCharCode(...new Uint8Array(result)));
-}
-
-function sameHash(a: string, b: string): boolean {
-  const encoder = new TextEncoder();
-  return a.length === b.length && crypto.subtle.timingSafeEqual(encoder.encode(a), encoder.encode(b));
-}
-
 const groupRecord = (ctx: Ctx, id: number) => ctx.db.prepare(GROUP_SELECT + " WHERE g.id = ?").bind(uidOf(ctx), id);
 
 async function getGroup(ctx: Ctx, id: number): Promise<GroupRow> {
@@ -1228,7 +1067,7 @@ async function ownedGroup(ctx: Ctx, id: number): Promise<GroupRow> {
 }
 
 function groupMode(value: unknown): GroupMode {
-  if (value !== "public" && value !== "private" && value !== "invite" && value !== "passcode") {
+  if (value !== "public" && value !== "private" && value !== "invite") {
     throw new ApiError(400, "Choose a group access mode.");
   }
   return value;
@@ -1246,12 +1085,11 @@ async function createGroup(ctx: Ctx, data: Body) {
   const name = textField(data, "name", 2, 60, "Group name");
   const description = textField(data, "description", 0, 500, "Description");
   const mode = groupMode(data.mode ?? (data.is_private === true ? "invite" : "public"));
-  const hash = mode === "passcode" ? await hashPasscode(textField(data, "passcode", 16, 128, "Passphrase")) : null;
   const code = inviteCode(), uid = account(ctx).id;
   const [created] = await ctx.db.batch([
-    ctx.db.prepare(`INSERT INTO groups (name, description, owner_id, is_private, invite_code, created, mode, invite_active, passcode_hash)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(name, description, uid, Number(mode !== "public"), code, now(),
-        mode, Number(mode === "invite"), hash),
+    ctx.db.prepare(`INSERT INTO groups (name, description, owner_id, is_private, invite_code, created, mode, invite_active)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).bind(name, description, uid, Number(mode !== "public"), code, now(),
+        mode, Number(mode === "invite")),
     ctx.db.prepare("INSERT INTO group_members (group_id, user_id, joined) SELECT id, ?, ? FROM groups WHERE invite_code = ?")
       .bind(uid, now(), code),
   ]);
@@ -1272,7 +1110,7 @@ async function groupDetail(ctx: Ctx, id: number) {
   const g = group!.results[0];
   if (!g) throw new ApiError(404, "No such group.");
   if (g.is_private && !g.is_member) {
-    if (!ctx.user || (g.mode !== "private" && g.mode !== "passcode")) throw new ApiError(404, "No such group.");
+    if (!ctx.user || g.mode !== "private") throw new ApiError(404, "No such group.");
     return {restricted: {mode: g.mode, pending: requests!.results.some(r => r.user_id === uid)}};
   }
   const ids = new Set(members!.results.map(r => r.user_id));
@@ -1286,7 +1124,7 @@ async function groupDetail(ctx: Ctx, id: number) {
   };
 }
 
-async function joinGroup(ctx: Ctx, id: number, data: Body) {
+async function joinGroup(ctx: Ctx, id: number) {
   const uid = account(ctx).id, db = ctx.db;
   const g = await groupRecord(ctx, id).first<GroupRow>();
   if (!g || (!g.is_member && g.mode === "invite")) throw new ApiError(404, "No such group.");
@@ -1298,20 +1136,9 @@ async function joinGroup(ctx: Ctx, id: number, data: Body) {
     if (!saved.meta.changes) throw new ApiError(409, "Group access changed. Try again.");
     return {id, pending: true};
   }
-  if (g.mode === "passcode") {
-    const passcode = textField(data, "passcode", 16, 128, "Passphrase");
-    const window = Math.floor(now() / 900);
-    const attempt = await db.prepare(`INSERT INTO group_passcode_attempts (group_id, user_id, window, attempts)
-      VALUES (?, ?, ?, 1) ON CONFLICT(group_id, user_id) DO UPDATE SET
-        attempts = CASE WHEN window = excluded.window THEN attempts + 1 ELSE 1 END,
-        window = excluded.window WHERE window <> excluded.window OR attempts < 5 RETURNING attempts`)
-      .bind(id, uid, window).first();
-    if (!attempt) throw new ApiError(429, "Too many attempts. Try again after the current 15-minute window.");
-    const saved = g.passcode_hash;
-    if (!saved || !sameHash(await hashPasscode(passcode, saved.split(":")[0]), saved)) throw new ApiError(403, "Incorrect passphrase.");
-  }
+  if (g.mode !== "public") throw new ApiError(404, "No such group.");
   const joined = await db.prepare(`INSERT INTO group_members (group_id, user_id, joined)
-    SELECT id, ?, ? FROM groups WHERE id = ? AND access_version = ?
+    SELECT id, ?, ? FROM groups WHERE id = ? AND access_version = ? AND mode = 'public'
     ON CONFLICT(group_id, user_id) DO UPDATE SET joined = group_members.joined`).bind(uid, now(), id, g.access_version).run();
   if (!joined.meta.changes) throw new ApiError(409, "Group access changed. Try again.");
   return {id};
@@ -1320,13 +1147,11 @@ async function joinGroup(ctx: Ctx, id: number, data: Body) {
 async function settingsGroup(ctx: Ctx, id: number, data: Body) {
   const g = await ownedGroup(ctx, id);
   const mode = groupMode(data.mode);
-  const hash = mode === "passcode" ? data.passcode === undefined && g.passcode_hash
-    ? g.passcode_hash : await hashPasscode(textField(data, "passcode", 16, 128, "Passphrase")) : null;
   const {db} = ctx;
   const [updated] = await db.batch([
-    db.prepare(`UPDATE groups SET mode = ?, is_private = ?, passcode_hash = ?, access_version = access_version + 1,
+    db.prepare(`UPDATE groups SET mode = ?, is_private = ?, access_version = access_version + 1,
       invite_active = CASE WHEN mode = ? THEN invite_active ELSE 0 END WHERE id = ? AND access_version = ?`)
-      .bind(mode, Number(mode !== "public"), hash, mode, id, g.access_version),
+      .bind(mode, Number(mode !== "public"), mode, id, g.access_version),
     db.prepare("DELETE FROM group_requests WHERE group_id = ? AND EXISTS (SELECT 1 FROM groups WHERE id = ? AND mode <> 'private')").bind(id, id),
   ]);
   if (!updated!.meta.changes) throw new ApiError(409, "Group access changed. Try again.");
@@ -1398,16 +1223,16 @@ const ROUTES: Route[] = [ // method, path pattern, handler, who
   ["GET", /^\/api\/markets$/, listMarkets, PUBLIC],
   ["POST", /^\/api\/markets$/, createMarket, ACCOUNT],
   ["GET", /^\/api\/markets\/(\d+)$/, marketDetail, PUBLIC],
-  ["GET", /^\/api\/markets\/(\d+)\/orderbook\.csv$/, exportOrderBook, PUBLIC],
   ["POST", /^\/api\/markets\/(\d+)\/trade$/, trade, ACCOUNT],
-  ["POST", /^\/api\/markets\/(\d+)\/limit-orders$/, placeLimitOrder, ACCOUNT],
-  ["POST", /^\/api\/limit-orders\/(\d+)\/cancel$/, cancelLimitOrder, ACCOUNT],
   ["POST", /^\/api\/markets\/(\d+)\/resolve$/, resolve, ACCOUNT],
   ["POST", /^\/api\/markets\/(\d+)\/reputation-vote$/, rateSettlement, ACCOUNT],
+  ["POST", /^\/api\/markets\/(\d+)\/settlement-report$/, reportSettlement, ACCOUNT],
   ["POST", /^\/api\/markets\/(\d+)\/reputation-report$/, reportReputation, ACCOUNT],
   ["GET", /^\/api\/portfolio$/, portfolio, ACCOUNT],
   ["GET", /^\/api\/leaderboard$/, leaderboard, PUBLIC],
   ["GET", /^\/api\/admin\/users$/, adminUsers, ACCOUNT],
+  ["GET", /^\/api\/admin\/settlement-reports$/, settlementReports, ACCOUNT],
+  ["POST", /^\/api\/admin\/settlement-reports\/(\d+)\/review$/, reviewSettlementReport, ACCOUNT],
   ["GET", /^\/api\/admin\/reputation-reports$/, reputationReports, ACCOUNT],
   ["POST", /^\/api\/admin\/reputation-reports\/(\d+)\/review$/, reviewReputationReport, ACCOUNT],
   ["POST", /^\/api\/admin\/test-email$/, adminTestEmail, ACCOUNT],
@@ -1472,6 +1297,7 @@ async function handle(request: Request, env: Env, exec: ExecutionContext): Promi
     }
     if (route[3] !== PUBLIC && !ctx.email) throw new ApiError(401, `Sign in with your @${ctx.domain} email first.`);
     if (ctx.email) ctx.user = await ctx.db.prepare("SELECT * FROM users WHERE email = ?").bind(ctx.email).first<UserRow>();
+    if (ctx.user) ctx.user.is_admin = Number(isConfiguredAdmin(env, ctx.user.email));
     if (route[3] === ACCOUNT && !ctx.user) throw new ApiError(403, "Pick a display name first.");
 
     const args = match.slice(1).map(a => /^\d+$/.test(a) ? Number(a) : a); // ids are numbers, invite codes are letters

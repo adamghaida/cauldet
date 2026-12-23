@@ -20,15 +20,14 @@ Carnegie Mellon University.
   only picks a display name.
 - **Markets.** Anyone signed in can create a yes/no or multi-outcome question
   with resolution criteria and a closing date.
-- **Trading.** Market trades use an automated market maker (LMSR), so trading
-  can start with an empty order book. Limit orders can match with other
-  traders at their chosen prices.
+- **Trading.** Trades execute against an automated market maker (LMSR).
+  Buys and sells execute immediately at the available market price.
 - **Groups.** Anyone can start a group and share its invite link. A group has
   its own markets and its own leaderboard. A private group's markets are
   visible to its members only.
 - **Resolution.** The admin resolves each market; every winning share pays one
-  credit. The first person to join is the admin. A group's owner can also
-  resolve that group's markets.
+  credit. A group's owner can also resolve that group's markets. Traders can
+  report inaccurate settlements and request an email notification to the site admin.
 - **Email notifications.** A new market emails the people it's for (everyone,
   or a group's members); a resolution emails everyone who held shares, with
   what they were paid. Every email has an unsubscribe link, and Settings has
@@ -141,56 +140,28 @@ single LMSR. A trade with the market maker changes every marginal price.
 A price floor of 1% applies to each outcome, and amounts past that limit
 stay with the trader. The winning outcome pays one credit per share.
 Published choices and their IDs are immutable. Binary markets keep their
-original storage and price bounds. Each outcome has its own bids and asks.
-An administrator can void an invalid
-market with a reason. Each remaining share pays one credit divided by the
-number of outcomes, regardless of outcome, in the same guarded settlement
-batch. This is an equal payout, not a reversal of earlier trades.
-
-## Order book and limit orders
-
-Use **Limit** on a market to enter a quantity and a maximum buy price or
-minimum sell price per share. Compatible orders for the same outcome match
-at the resting order's price. The best price fills first, with earlier orders
-first at the same price. Orders can fill partially. The market maker can fill
-a remaining order when the entire remaining quantity fits within its limit
-and the market's price bounds. **Market** trades use the automated market maker.
-
-Find unfilled shares under **Portfolio → Pending orders**. Buy orders reserve
-credits for the remaining quantity at the limit price. Sell orders reserve the
-remaining shares. Cancelling or reaching market close releases the reservation.
-Payouts and portfolio valuation continue to include reserved assets.
-
-The market page groups bids and asks by outcome and price. The **Export order
-book as CSV** action includes every available level across all outcomes.
-Market visibility rules apply to the table and download. Public levels display
-aggregate quantities, which can still be correlated with changes in trading
-activity. Executions use the anonymity preference saved on each order.
+original storage and price bounds. Past voids and their payouts remain in
+the transaction history.
 
 ## Group access
 
-Owners choose public membership, private membership by approval, invite-only
-membership, or membership by shared passphrase. Restricted groups are absent
-from discovery. Known approval and passphrase links reveal only the join
-method to signed-in nonmembers. Owners can rotate or revoke a group invitation
-and remove members. Changing modes disables existing links and removes a stored
-passphrase when switching away from that mode. Legacy private groups keep
-their membership and existing invitation link and become invite-only.
+Owners choose public membership, private membership by approval, or
+invite-only membership. Restricted groups are absent from discovery. Known
+approval links show the request option to signed-in nonmembers. Owners can
+rotate or revoke invitations and remove members. Former passphrase groups
+now use approval, and their existing members keep access.
 
-Use a strong shared passphrase of at least 16 characters. Workers stores
-a salted PBKDF2 verifier and limits each account to five attempts per group
-per 15-minute window. Group links are bearer credentials. Restricted market
-details, activity, link previews and exports are members-only. Public rankings
-exclude the value and cash effects of restricted markets. A former member
-keeps access to their own financial information with restricted market and
-outcome labels removed.
+Group links are bearer credentials. Restricted market details, activity, and
+link previews are members-only. Public rankings exclude the value and cash
+effects of restricted markets. A former member keeps access to their own
+financial information with restricted market and outcome labels removed.
 
 ## Portfolio analytics
 
 Portfolio value is available credits plus holdings marked at current LMSR
 prices. Average acquisition cost is maintained separately for each outcome.
 Sales realize proceeds minus the average cost of the shares sold. Settlement
-realizes the payout minus the remaining cost. There are no fees. Total portfolio value includes credits reserved for pending buy orders. Returns are relative to the starting credit grant. A discrepancy from
+realizes the payout minus the remaining cost. There are no fees. Returns are relative to the starting credit grant. A discrepancy from
 the reconstructed trading ledger is shown as other credits.
 
 The Worker processes newly recorded executions into a per-account cost-basis
@@ -202,10 +173,16 @@ shows the 50 most recent trades and settlements.
 
 ## Settlement reputation
 
-After a public market is resolved or voided, traders who executed a trade in
-that market can cast one vote on whether the settlement was accurate. Market
-creators cannot vote on their own markets. Each profile starts with 10
-reputation points. Accurate votes add one point and inaccurate votes subtract one.
+After settlement, traders who executed a trade in that market can vote once
+on whether it followed the published criteria. Market creators cannot vote
+on their own markets. Each profile starts with 10 reputation points. Accurate
+votes on public markets add one point and inaccurate votes subtract one.
+
+A trader who votes **Inaccurate** can send an explanation to the private
+**Settlement reports** queue in Account administration. The optional email
+checkbox notifies configured admins when email is enabled. Emails contain a
+link to the queue. The report remains in the queue if the notification fails.
+An admin can mark a report reviewed, and the trader sees the result.
 
 Creators can report suspected coordinated downvoting from their profile.
 Reports are private to the creator and site admin. An admin can review reports
@@ -222,11 +199,11 @@ Messages from accounts in anonymous mode appear under “Anonymous.”
 
 Back up the D1 database and confirm the database binding points to your
 installation. On a database already using migrations 001–003, apply each
-migration from 004 through 014 once in numeric order before deploying the
+migration from 004 through 017 once in numeric order before deploying the
 Worker. Repeat the checks against a staging copy before targeting production.
 
 ```sh
-for migration in migrations/00[4-9]-*.sql migrations/01[01234]-*.sql; do
+for migration in migrations/00[4-9]-*.sql migrations/01[0-7]-*.sql; do
   npx wrangler d1 execute polycmu --remote --file="$migration" || exit 1
 done
 npm run deploy
@@ -234,6 +211,7 @@ npm run deploy
 
 For a new database, run `npm run db:remote` instead of applying historical
 migrations. For existing local data, use `--local` in the migration commands.
-The initial portfolio read replays only that account's executions. Check
-passphrase hashing against your Workers CPU budget on staging. Public group
-previews served before an access change may still be cached by third parties.
+Set `ADMIN_ANDREW_IDS` to a comma-separated list of Andrew IDs before deploying.
+Only those signed-in accounts can access the administration tools. The initial
+portfolio read replays only that account's executions. Public group previews
+served before an access change may still be cached by third parties.

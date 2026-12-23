@@ -16,8 +16,9 @@ npm run db:local
 npm run dev
 ```
 
-Open http://localhost:8787. You are signed in as the address in `.dev.vars`,
-and the first account to pick a display name is the admin. To act as someone
+Open http://localhost:8787. You are signed in as the address in `.dev.vars`.
+Use `ADMIN_ANDREW_IDS` to list the Andrew IDs that can administer Cauldet.
+To act as someone
 else, send an `X-Dev-Email` header (`anon` for a signed-out visitor):
 
 ```bash

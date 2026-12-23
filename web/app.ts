@@ -8,7 +8,12 @@ interface Market {
   id: number; question: string; description: string; creator: string; status: "open" | "resolved"; outcome: Side | null;
   closes_at: number; created: number; b: number; q_yes: number; q_no: number; p_yes: number; volume: number; traders: number;
   group: GroupRef | null;
+  /** A question with several answers: `answers` lists them, most likely first. It isn't traded itself. */
+  multi: boolean; answers?: Answer[];
+  /** For an answer: its own text, and the question it belongs to. */
+  answer: string | null; parent_id: number | null;
 }
+interface Answer { id: number; answer: string; p_yes: number; status: "open" | "resolved"; outcome: Side | null; }
 interface PricePoint { ts: number; p: number; }
 interface Trade { name: string; side: Side; shares: number; credits: number; ts: number; }
 interface Position { yes: number; no: number; }
@@ -97,6 +102,7 @@ function sharesFor(b: number, qSide: number, qOther: number, credits: number): n
 const OUTCOME = (m: {outcome: Side | null}): string => (m.outcome ?? "").toUpperCase();
 
 function statusTag(m: Market): HTMLElement | null {
+  if (m.multi) return m.status === "resolved" ? h("span", {class: "tag yes"}, "Resolved") : isClosed(m) ? h("span", {class: "tag closed"}, "Closed, awaiting resolution") : null;
   if (m.status === "resolved") return h("span", {class: "tag " + m.outcome}, "Resolved " + OUTCOME(m));
   if (isClosed(m)) return h("span", {class: "tag closed"}, "Closed, awaiting resolution");
   return null;
@@ -124,12 +130,24 @@ function renderBar(): void {
 
 // ---- views ----
 // One market row. `inGroup` leaves the group's name off when the page is already that group's.
+// On a card, a question with several answers shows its leader large and the next two beneath.
+function answersSummary(m: Market): Kid[] {
+  const [top, ...rest] = m.answers ?? [];
+  if (!top) return [h("div", {class: "row"}, statusTag(m))];
+  return [
+    h("div", {class: "row"}, h("div", {class: "pct"}, top.outcome === "yes" ? "Won" : pct(top.p_yes), h("small", null, top.answer)), statusTag(m)),
+    h("div", {class: "ans", style: "grid-area:m"},
+      rest.slice(0, 2).map(a => h("div", {class: "arow"}, h("span", null, a.answer), h("span", null, a.status === "open" ? pct(a.p_yes) : a.outcome === "yes" ? "Won" : "Lost"))),
+      rest.length > 2 && h("div", {class: "arow more"}, "+ " + (rest.length - 2) + " more")),
+  ];
+}
+
 function marketCard(m: Market, inGroup = false): HTMLElement {
   return h("a", {href: "#/m/" + m.id, class: "card mkt"},
     h("div", {class: "q"}, m.question),
-    h("div", {class: "row"},
+    ...flatten(m.multi ? answersSummary(m) : [h("div", {class: "row"},
       h("div", {class: "pct"}, pct(m.p_yes), h("small", null, "chance")), statusTag(m)),
-    h("div", {class: "meter"}, h("i", {style: "width:" + m.p_yes * 100 + "%"})),
+    h("div", {class: "meter"}, h("i", {style: "width:" + m.p_yes * 100 + "%"}))]),
     h("div", {class: "meta"}, (m.group && !inGroup ? m.group.name + " · " : "") +
       cr(m.volume) + " cr volume · " + m.traders + " trader" + (m.traders === 1 ? "" : "s") +
       (m.status === "open" ? " · closes " + when(m.closes_at) : "")));
@@ -185,11 +203,93 @@ function chart(history: PricePoint[]): SVGElement {
   return svg;
 }
 
+// The discussion under a market. It redraws in place, so posting doesn't reset the rest of the page.
+function discussionFor(id: string, firstComments: Comment[]): HTMLElement {
+  // ---- discussion: redrawn in place, so posting doesn't reset the rest of the page ----
+  let comments = firstComments;
+  const thread = h("div"), count = h("span", {class: "meta", style: "font-weight:400"});
+  const reload = async () => { comments = (await api<{comments: Comment[]}>("/markets/" + id)).comments; drawThread(); };
+  function drawThread(): void {
+    count.textContent = comments.length ? " · " + comments.length : "";
+    thread.replaceChildren(...flatten(comments.length ? comments.map(c => h("div", {class: "cmt"},
+      h("div", {class: "by"},
+        h("span", null, h("b", null, c.name), c.holds && [" ", h("span", {class: "tag " + c.holds}, "holds " + c.holds.toUpperCase())]),
+        h("span", null, ago(c.ts), c.can_delete && [" · ", h("button", {class: "link", onclick: async () => {
+          if (!confirm("Delete this comment?")) return;
+          try { await api(`/comments/${c.id}/delete`, {}); await reload(); } catch (e) { alert(messageOf(e)); }
+        }}, "Delete")])),
+      h("div", {class: "body"}, c.body)))
+      : [h("div", {class: "meta"}, "No comments yet. Say why you think it's YES or NO.")]));
+  }
+  drawThread();
+  const box = h("textarea", {rows: "2", maxlength: "1000", placeholder: "Add a comment: evidence, a source, your reasoning"});
+  const boxErr = h("div", {class: "err"});
+  const post: HTMLButtonElement = h("button", {onclick: async () => {
+    if (!box.value.trim() || post.disabled) return;
+    post.disabled = true; boxErr.textContent = "";
+    try { await api(`/markets/${id}/comments`, {body: box.value}); box.value = ""; await reload(); }
+    catch (e) { boxErr.textContent = messageOf(e); }
+    post.disabled = false;
+  }}, "Post");
+  const discussion = h("div", {class: "card"}, h("h2", null, "Discussion", count), thread,
+    user ? h("div", {class: "cmtbox"}, box, h("div", {class: "row"}, boxErr, post))
+      : h("p", {class: "meta", style: "margin:16px 0 0"}, h("a", {href: signInHref(), style: "text-decoration:underline;text-underline-offset:3px"},
+          signInText()), " to join the discussion."));
+  return discussion;
+}
+
+// "Share": the phone's share sheet where there is one, otherwise copies the link.
+function shareButton(id: number, title: string, line: string): HTMLButtonElement {
+  const url = location.origin + "/m/" + id;
+  const share: HTMLButtonElement = h("button", {class: "link", onclick: async () => {
+    try {
+      if (typeof navigator.share === "function") await navigator.share({title, text: title + " (" + line + ")", url});
+      else { await navigator.clipboard.writeText(url); share.textContent = "Link copied"; setTimeout(() => share.textContent = "Share", 2000); }
+    } catch (e) { if (!(e instanceof Error && e.name === "AbortError")) prompt("Copy this link:", url); }
+  }}, "Share");
+  return share;
+}
+
+// The page for a question with several answers: each answer links to its own market.
+function eventView(id: string, m: Market, canResolve: boolean, comments: Comment[]): HTMLElement {
+  const answers = m.answers ?? [], open = answers.filter(a => a.status === "open");
+  const top = open[0], winner = answers.find(a => a.outcome === "yes");
+  const settle = async (a: Answer) => {
+    if (!confirm('Resolve this with "' + a.answer + '" as the winner? Every other open answer resolves NO. This can\'t be undone.')) return;
+    try { await api(`/markets/${id}/resolve-answer`, {answer_id: a.id}); user = (await api<{user: User | null}>("/me")).user; render(); }
+    catch (e) { alert(messageOf(e)); }
+  };
+  return h("div", null,
+    h("h1", {class: "q"}, m.question),
+    h("p", {class: "sub"}, m.group && [h("a", {href: "#/g/" + m.group.id, style: "text-decoration:underline;text-underline-offset:3px"}, m.group.name), " · "],
+      "By " + m.creator + " · " + answers.length + " answers · " + cr(m.volume) + " cr volume · " +
+      (m.status === "open" ? (isClosed(m) ? "closed " : "closes ") + when(m.closes_at) : "resolved"), " · ",
+      shareButton(m.id, m.question, winner ? winner.answer + " won" : top ? top.answer + " leads at " + pct(top.p_yes) : answers.length + " answers")),
+    h("div", {class: "two"},
+      h("div", {class: "stack"},
+        h("div", {class: "card"},
+          h("div", {style: "display:flex;justify-content:space-between;align-items:baseline"}, h("h2", null, "Answers"), statusTag(m)),
+          answers.map(a => h("a", {href: "#/m/" + a.id, class: "answer"},
+            h("span", {class: "name"}, a.answer),
+            a.status === "open" ? h("span", {class: "odds"}, pct(a.p_yes))
+              : h("span", {class: "tag " + (a.outcome ?? "")}, a.outcome === "yes" ? "Won" : "Lost"),
+            h("div", {class: "meter"}, h("i", {style: "width:" + (a.status === "open" ? a.p_yes : Number(a.outcome === "yes")) * 100 + "%"}))))),
+        m.description && h("div", {class: "card"}, h("h2", null, "Resolution criteria"), h("div", {class: "desc"}, m.description))),
+      h("div", {class: "stack"},
+        h("div", {class: "card"}, h("h2", null, "How to trade"),
+          h("p", {class: "meta", style: "margin:0"}, "Each answer is its own YES/NO market with its own odds. Open an answer to buy YES if you think it's the one, or NO if you think it isn't.")),
+        canResolve && open.length > 0 && h("div", {class: "card"}, h("h2", null, "Resolve"),
+          h("p", {class: "meta", style: "margin-top:0"}, "Pick the winner. It resolves YES, every other answer resolves NO, and trading ends. This can't be undone."),
+          open.map(a => h("button", {style: "width:100%;margin-top:8px", onclick: () => settle(a)}, a.answer + " won"))))),
+    h("div", {class: "talk"}, discussionFor(id, comments)));
+}
+
 async function marketView(id: string): Promise<HTMLElement> {
-  const {market: m, history, trades, position, can_resolve, comments: firstComments, limit_buys, limit_buy_warn} = await api<{
+  const {market: m, history, trades, position, can_resolve, comments: firstComments, limit_buys, limit_buy_warn, parent} = await api<{
     market: Market; history: PricePoint[]; trades: Trade[]; position: Position; can_resolve: boolean; comments: Comment[];
-    limit_buys: number; limit_buy_warn: number}>("/markets/" + id);
+    limit_buys: number; limit_buy_warn: number; parent: {id: number; question: string} | null}>("/markets/" + id);
   document.title = m.question + " · Cauldet";
+  if (m.multi) return eventView(id, m, can_resolve, firstComments);
   const tradable = m.status === "open" && !isClosed(m);
   // The panel opens on the side they already hold, since that's the only side they can add to.
   const state: {action: "buy" | "sell"; side: Side} = {action: "buy", side: position.no > 0.005 && position.yes <= 0.005 ? "no" : "yes"};
@@ -293,36 +393,7 @@ async function marketView(id: string): Promise<HTMLElement> {
         catch (e) { alert(messageOf(e)); }
       }}, "Resolve " + o.toUpperCase()))));
 
-  // ---- discussion: redrawn in place, so posting doesn't reset the rest of the page ----
-  let comments = firstComments;
-  const thread = h("div"), count = h("span", {class: "meta", style: "font-weight:400"});
-  const reload = async () => { comments = (await api<{comments: Comment[]}>("/markets/" + id)).comments; drawThread(); };
-  function drawThread(): void {
-    count.textContent = comments.length ? " · " + comments.length : "";
-    thread.replaceChildren(...flatten(comments.length ? comments.map(c => h("div", {class: "cmt"},
-      h("div", {class: "by"},
-        h("span", null, h("b", null, c.name), c.holds && [" ", h("span", {class: "tag " + c.holds}, "holds " + c.holds.toUpperCase())]),
-        h("span", null, ago(c.ts), c.can_delete && [" · ", h("button", {class: "link", onclick: async () => {
-          if (!confirm("Delete this comment?")) return;
-          try { await api(`/comments/${c.id}/delete`, {}); await reload(); } catch (e) { alert(messageOf(e)); }
-        }}, "Delete")])),
-      h("div", {class: "body"}, c.body)))
-      : [h("div", {class: "meta"}, "No comments yet. Say why you think it's YES or NO.")]));
-  }
-  drawThread();
-  const box = h("textarea", {rows: "2", maxlength: "1000", placeholder: "Add a comment: evidence, a source, your reasoning"});
-  const boxErr = h("div", {class: "err"});
-  const post: HTMLButtonElement = h("button", {onclick: async () => {
-    if (!box.value.trim() || post.disabled) return;
-    post.disabled = true; boxErr.textContent = "";
-    try { await api(`/markets/${id}/comments`, {body: box.value}); box.value = ""; await reload(); }
-    catch (e) { boxErr.textContent = messageOf(e); }
-    post.disabled = false;
-  }}, "Post");
-  const discussion = h("div", {class: "card"}, h("h2", null, "Discussion", count), thread,
-    user ? h("div", {class: "cmtbox"}, box, h("div", {class: "row"}, boxErr, post))
-      : h("p", {class: "meta", style: "margin:16px 0 0"}, h("a", {href: signInHref(), style: "text-decoration:underline;text-underline-offset:3px"},
-          signInText()), " to join the discussion."));
+  const discussion = discussionFor(id, firstComments);
 
   const shareUrl = location.origin + "/m/" + m.id;
   const share: HTMLButtonElement = h("button", {class: "link", onclick: async () => {
@@ -333,7 +404,9 @@ async function marketView(id: string): Promise<HTMLElement> {
     } catch (e) { if (!(e instanceof Error && e.name === "AbortError")) prompt("Copy this link:", shareUrl); }
   }}, "Share");
   return h("div", null,
-    h("h1", {class: "q"}, m.question),
+    // An answer's page: its question above, as the way back to the other answers.
+    parent && h("p", {class: "crumb"}, h("a", {href: "#/m/" + parent.id}, "← " + parent.question)),
+    h("h1", {class: "q"}, parent && m.answer ? m.answer : m.question),
     h("p", {class: "sub"}, m.group && [h("a", {href: "#/g/" + m.group.id, style: "text-decoration:underline;text-underline-offset:3px"}, m.group.name), " · "],
       "By " + m.creator + " · " + cr(m.volume) + " cr volume · " +
       (m.status === "open" ? (isClosed(m) ? "closed " : "closes ") + when(m.closes_at) : "resolved"), " · ", share),
@@ -350,7 +423,7 @@ async function marketView(id: string): Promise<HTMLElement> {
             h("td", null, t.shares > 0 ? "bought " : "sold ", h("span", {class: "tag " + t.side}, t.side.toUpperCase())),
             h("td", {class: "num"}, sh(Math.abs(t.shares)) + " sh"),
             h("td", {class: "num"}, cr(Math.abs(t.credits)) + " cr"))))
-          : h("div", {class: "meta"}, "No trades yet. The price starts at 50%."))),
+          : h("div", {class: "meta"}, parent ? "No trades yet." : "No trades yet. The price starts at 50%."))),
       h("div", {class: "stack"},
         panel,
         (position.yes > 0.005 || position.no > 0.005) && h("div", {class: "card"}, h("h2", null, "Your position"),
@@ -392,6 +465,20 @@ async function newMarketView(groupId?: string): Promise<HTMLElement> {
   const where = h("select", null, h("option", {value: ""}, "Everyone (campus-wide)"),
     mine.map(g => h("option", {value: g.id, selected: String(g.id) === groupId}, g.name + (g.is_private ? " (private)" : ""))));
   const q = h("input", {type: "text", placeholder: "Will the dining hall reopen before spring break?"});
+  // Several answers instead of yes/no: each answer gets its own odds.
+  const several = h("input", {type: "checkbox", style: "width:auto;margin:0 8px 0 0"});
+  const answerInput = () => h("input", {type: "text", maxlength: "60", placeholder: "An answer"});
+  const answerList = h("div", null, answerInput(), answerInput(), answerInput());
+  const addAnswer: HTMLButtonElement = h("button", {type: "button", class: "link", onclick: () => {
+    answerList.append(answerInput());
+    if (answerList.children.length >= 12) addAnswer.hidden = true;
+  }}, "Add another answer");
+  const answerField = h("div", {class: "field", hidden: true}, h("label", null, "Answers"), answerList,
+    h("div", {class: "hint"}, "Each answer becomes its own YES/NO market, starting at even odds. Leave unused boxes empty. ", addAnswer));
+  several.addEventListener("change", () => {
+    answerField.hidden = !several.checked;
+    q.placeholder = several.checked ? "Who will win the student election?" : "Will the dining hall reopen before spring break?";
+  });
   const d = h("textarea", {rows: "4", maxlength: "2000", placeholder: "Exactly what counts as YES, and what source settles it."});
   const def = new Date(Date.now() + 14 * 864e5 - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
   const c = h("input", {type: "datetime-local", value: def});
@@ -402,12 +489,17 @@ async function newMarketView(groupId?: string): Promise<HTMLElement> {
     h("form", {class: "card", onsubmit: async e => {
       e.preventDefault();
       try {
+        const answers = several.checked
+          ? [...answerList.querySelectorAll("input")].map(i => i.value.trim()).filter(Boolean) : undefined;
         const {id} = await api<{id: number}>("/markets", {question: q.value, description: d.value, closes_at: new Date(c.value).getTime() / 1000,
-          group_id: where.value ? Number(where.value) : null});
+          group_id: where.value ? Number(where.value) : null, answers});
         location.hash = "#/m/" + id;
       } catch (ex) { err.textContent = messageOf(ex); }
     }},
-      field("Question", q), field("Resolution criteria", d), field("Trading closes", c),
+      field("Question", q),
+      h("div", {class: "field"}, h("label", {style: "display:flex;align-items:center;font-size:15px;color:var(--ink)"}, several, "Several answers, instead of yes or no")),
+      answerField,
+      field("Resolution criteria", d), field("Trading closes", c),
       mine.length ? field("Who it's for", where, "Markets in a private group are visible to its members only.") : null,
       h("button", {class: "primary"}, "Create market"), err));
 }

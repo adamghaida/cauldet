@@ -5,6 +5,7 @@
 
 import {cardPng, type Card} from "./card.ts";
 
+const MAX_ANSWERS = 12;       // answers a question can have
 const START_BALANCE = 1000;   // credits every new account gets
 const LIQUIDITY = 100;        // LMSR "b": higher = prices move less per credit
 const PRICE_FLOOR = 0.01;     // no trade can push the chance of YES below 1% or above 99%; past that, trades fill at a flat price
@@ -37,6 +38,10 @@ interface MarketRow {
   id: number; question: string; description: string; creator_id: number; b: number; q_yes: number; q_no: number;
   status: "open" | "resolved"; outcome: Side | null; closes_at: number; created: number; resolved_at: number | null;
   version: number; group_id: number | null;
+  /** 1 for a question with several answers. It isn't traded itself: each answer is a child market. */
+  multi: number;
+  /** For an answer: the question it belongs to, and the answer's own text. */
+  parent_id: number | null; answer: string | null;
   creator: string; group_name: string | null; group_private: number | null; group_owner: number | null;
   volume: number; traders: number;
 }
@@ -203,13 +208,33 @@ const marketJson = (m: MarketRow) => ({
   q_yes: m.q_yes, q_no: m.q_no, p_yes: priceYes(m.b, m.q_yes, m.q_no),
   volume: m.volume, traders: m.traders,
   group: m.group_id ? {id: m.group_id, name: m.group_name, is_private: !!m.group_private} : null,
+  multi: !!m.multi, parent_id: m.parent_id, answer: m.answer,
 });
 
+// A question with several answers, with each answer's odds, most likely first. It counts as
+// resolved once every answer is.
+function eventJson(m: MarketRow, answers: MarketRow[]) {
+  const done = answers.length > 0 && answers.every(a => a.status !== "open");
+  return {...marketJson(m), status: done ? "resolved" as const : m.status,
+    answers: answers.map(a => ({id: a.id, answer: a.answer ?? "", p_yes: priceYes(a.b, a.q_yes, a.q_no), status: a.status, outcome: a.outcome}))
+      .sort((a, b) => Number(b.outcome === "yes") - Number(a.outcome === "yes") || b.p_yes - a.p_yes)};
+}
+
+// A list of markets as the pages show it: answers folded into their question, open ones first.
+function nest(rows: MarketRow[]) {
+  const answers = new Map<number, MarketRow[]>();
+  for (const r of rows) if (r.parent_id != null) answers.set(r.parent_id, [...(answers.get(r.parent_id) ?? []), r]);
+  return rows.filter(r => r.parent_id == null).map(r => r.multi ? eventJson(r, answers.get(r.id) ?? []) : marketJson(r))
+    .sort((a, b) => Number(b.status === "open") - Number(a.status === "open") || b.created - a.created);
+}
+
+// A market's own trades, or for a question with several answers, the trades on all of them.
+const TRADES_OF = `(t.market_id = m.id OR t.market_id IN (SELECT c.id FROM markets c WHERE c.parent_id = m.id))`;
 const MARKET_SELECT = `
 SELECT m.*, u.name AS creator,
        g.name AS group_name, g.is_private AS group_private, g.owner_id AS group_owner,
-       COALESCE((SELECT SUM(ABS(credits)) FROM trades t WHERE t.market_id = m.id), 0) AS volume,
-       (SELECT COUNT(DISTINCT user_id) FROM trades t WHERE t.market_id = m.id) AS traders
+       COALESCE((SELECT SUM(ABS(credits)) FROM trades t WHERE ${TRADES_OF}), 0) AS volume,
+       (SELECT COUNT(DISTINCT user_id) FROM trades t WHERE ${TRADES_OF}) AS traders
 FROM markets m JOIN users u ON u.id = m.creator_id LEFT JOIN groups g ON g.id = m.group_id`;
 
 // True for markets this person may see: campus-wide ones, ones in public groups,
@@ -287,41 +312,55 @@ async function me(ctx: Ctx) {
 
 async function listMarkets(ctx: Ctx) {
   const {results} = await ctx.db.prepare(MARKET_SELECT + " WHERE " + VISIBLE +
-    " ORDER BY m.status = 'open' DESC, m.created DESC").bind(uidOf(ctx)).all<MarketRow>();
-  return {markets: results.map(marketJson)};
+    " ORDER BY m.id").bind(uidOf(ctx)).all<MarketRow>();
+  return {markets: nest(results)};
+}
+
+// A market's discussion: the latest 200 comments, oldest first, each with what its author holds there.
+// A comment can be deleted by its author, the admin, or the owner of the market's group.
+async function threadFor(ctx: Ctx, m: MarketRow) {
+  const {results} = await ctx.db.prepare(`SELECT * FROM (SELECT c.id, c.user_id, u.name, c.body, c.created AS ts,
+      COALESCE(p.yes, 0) AS yes, COALESCE(p.no, 0) AS no
+    FROM comments c JOIN users u ON u.id = c.user_id
+    LEFT JOIN positions p ON p.user_id = c.user_id AND p.market_id = c.market_id
+    WHERE c.market_id = ? ORDER BY c.id DESC LIMIT 200) ORDER BY id`).bind(m.id)
+    .all<{id: number; user_id: number; name: string; body: string; ts: number; yes: number; no: number}>();
+  const moderator = !!ctx.user && (!!ctx.user.is_admin || m.group_owner === ctx.user.id);
+  return results.map(c => ({
+    id: c.id, name: c.name, body: c.body, ts: c.ts,
+    holds: c.yes > 0.005 && c.yes >= c.no ? "yes" : c.no > 0.005 ? "no" : null,
+    can_delete: moderator || (!!ctx.user && c.user_id === ctx.user.id),
+  }));
 }
 
 async function marketDetail(ctx: Ctx, id: number) {
   const m = await getMarket(ctx.db, id, uidOf(ctx));
-  const [hist, recent, pos, talk, lim] = await ctx.db.batch<Record<string, unknown>>([
+  const can_resolve = !!ctx.user && (!!ctx.user.is_admin || m.group_owner === ctx.user.id);
+  if (m.multi) { // a question with several answers: nothing is traded here, only on its answers
+    const {results} = await ctx.db.prepare(MARKET_SELECT + " WHERE m.parent_id = ? ORDER BY m.id").bind(id).all<MarketRow>();
+    return {market: eventJson(m, results), parent: null, can_resolve, history: [], trades: [], position: {yes: 0, no: 0},
+      limit_buys: 0, limit_buy_warn: LIMIT_BUY_WARN, comments: await threadFor(ctx, m)};
+  }
+  const parent = m.parent_id == null ? null
+    : await ctx.db.prepare("SELECT id, question, (SELECT COUNT(*) FROM markets c WHERE c.parent_id = markets.id) AS answers FROM markets WHERE id = ?")
+      .bind(m.parent_id).first<{id: number; question: string; answers: number}>();
+  const [hist, recent, pos, lim] = await ctx.db.batch<Record<string, unknown>>([
     ctx.db.prepare(`SELECT ts, p FROM (SELECT id, ts, p_yes_after AS p FROM trades WHERE market_id = ?
                     ORDER BY id DESC LIMIT 1000) ORDER BY id`).bind(id), // the chart shows the latest 1,000 trades
     ctx.db.prepare(`SELECT u.name, t.side, t.shares, t.credits, t.ts FROM trades t
                     JOIN users u ON u.id = t.user_id WHERE t.market_id = ? ORDER BY t.id DESC LIMIT 20`).bind(id),
     ctx.db.prepare("SELECT yes, no FROM positions WHERE user_id = ? AND market_id = ?").bind(ctx.user ? ctx.user.id : -1, id),
-    // The latest 200 comments, oldest first, each with what its author holds in this market.
-    ctx.db.prepare(`SELECT * FROM (SELECT c.id, c.user_id, u.name, c.body, c.created AS ts,
-                      COALESCE(p.yes, 0) AS yes, COALESCE(p.no, 0) AS no
-                    FROM comments c JOIN users u ON u.id = c.user_id
-                    LEFT JOIN positions p ON p.user_id = c.user_id AND p.market_id = c.market_id
-                    WHERE c.market_id = ? ORDER BY c.id DESC LIMIT 200) ORDER BY id`).bind(id),
     ctx.db.prepare(`SELECT ${LIMIT_BUYS} AS n`).bind(ctx.user ? ctx.user.id : -1, now() - LIMIT_BUY_WINDOW),
   ]);
-  // A comment can be deleted by its author, the admin, or the owner of the market's group.
-  const moderator = !!ctx.user && (!!ctx.user.is_admin || m.group_owner === ctx.user.id);
   return {
-    market: marketJson(m),
-    can_resolve: !!ctx.user && (!!ctx.user.is_admin || m.group_owner === ctx.user.id),
-    history: [{ts: m.created, p: 0.5}, ...hist!.results],
+    market: marketJson(m), parent,
+    can_resolve,
+    history: [{ts: m.created, p: parent ? 1 / Math.max(2, parent.answers) : 0.5}, ...hist!.results], // where the price started
     trades: recent!.results,
     position: pos!.results[0] || {yes: 0, no: 0},
     // This week's buys at the limit's flat price, and the point past which the page warns about them.
     limit_buys: Number(lim!.results[0]?.n ?? 0), limit_buy_warn: LIMIT_BUY_WARN,
-    comments: talk!.results.map(c => ({
-      id: c.id, name: c.name, body: c.body, ts: c.ts,
-      holds: Number(c.yes) > 0.005 && Number(c.yes) >= Number(c.no) ? "yes" : Number(c.no) > 0.005 ? "no" : null,
-      can_delete: moderator || (!!ctx.user && c.user_id === ctx.user.id),
-    })),
+    comments: await threadFor(ctx, m),
   };
 }
 
@@ -333,6 +372,15 @@ async function createMarket(ctx: Ctx, data: Body) {
   const closesAt = numberField(data, "closes_at", "Closing time");
   if (closesAt <= now()) throw new ApiError(400, "Closing time must be in the future.");
   if (closesAt > now() + 10 * 365 * 86400) throw new ApiError(400, "Closing time is too far away.");
+  // Several answers: the question itself isn't traded; each answer becomes its own YES/NO market.
+  let answers: string[] | null = null;
+  if (data.answers != null) {
+    if (!Array.isArray(data.answers) || data.answers.length < 2 || data.answers.length > MAX_ANSWERS) {
+      throw new ApiError(400, `Give 2 to ${MAX_ANSWERS} answers.`);
+    }
+    answers = data.answers.map((value: unknown) => textField({value}, "value", 1, 60, "Each answer"));
+    if (new Set(answers.map(a => a.toLowerCase())).size !== answers.length) throw new ApiError(400, "Answers must be different from each other.");
+  }
   let groupId: number | null = null;
   if (data.group_id != null) {
     groupId = numberField(data, "group_id", "Group");
@@ -340,9 +388,22 @@ async function createMarket(ctx: Ctx, data: Body) {
       "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?").bind(groupId, user.id).first();
     if (!member) throw new ApiError(403, "Join that group before adding a market to it.");
   }
-  const res = await ctx.db.prepare(
-    "INSERT INTO markets (question, description, creator_id, b, closes_at, created, group_id) VALUES (?, ?, ?, ?, ?, ?, ?)")
-    .bind(question, description, user.id, LIQUIDITY, closesAt, now(), groupId).run();
+  const insert = "INSERT INTO markets (question, description, creator_id, b, closes_at, created, group_id, multi, parent_id, answer, q_no) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+  const res = await ctx.db.prepare(insert)
+    .bind(question, description, user.id, LIQUIDITY, closesAt, now(), groupId, answers ? 1 : 0, null, null, 0).run();
+  if (answers) {
+    const parent = res.meta.last_row_id;
+    // Answers start at even odds between them (1 in 3 each for three answers) rather than 50% apiece:
+    // a head start of NO shares puts the market maker's opening price there, at no cost to anyone.
+    const headStart = LIQUIDITY * Math.log(answers.length - 1);
+    try { // an answer's own question reads "Question — Answer", so emails, previews and portfolios need no special case
+      await ctx.db.batch(answers.map(a => ctx.db.prepare(insert)
+        .bind(`${question} — ${a}`, description, user.id, LIQUIDITY, closesAt, now(), groupId, 0, parent, a, headStart)));
+    } catch (e) {
+      await ctx.db.prepare("DELETE FROM markets WHERE id = ?").bind(parent).run();
+      throw e;
+    }
+  }
   ctx.later(notifyNewMarket(ctx.env, ctx.db, res.meta.last_row_id));
   if (!ctx.env.DEV_EMAIL) ctx.later(prepareCard(ctx.env, res.meta.last_row_id)); // not in local development: it starts a browser
   return {id: res.meta.last_row_id};
@@ -356,6 +417,7 @@ async function trade(ctx: Ctx, id: number, data: Body) {
 
   return withRetry(async () => {
     const m = await getMarket(db, id, uid);
+    if (m.multi) throw new ApiError(400, "This question has several answers. Pick one to trade on.");
     if (m.status !== "open") throw new ApiError(400, "This market is resolved.");
     if (m.closes_at <= now()) throw new ApiError(400, "Trading has closed on this market.");
     const [userRow, pos] = await db.batch<{balance: number} & Position>([
@@ -454,6 +516,7 @@ async function resolve(ctx: Ctx, id: number, data: Body) {
     if (!user.is_admin && m.group_owner !== user.id) {
       throw new ApiError(403, m.group_id ? "Only the group's owner or the admin can resolve this." : "Only the admin can resolve markets.");
     }
+    if (m.multi) throw new ApiError(400, "This question has several answers. Pick the winning one.");
     if (m.status !== "open") throw new ApiError(400, "Already resolved.");
     // Each winning share pays 1 credit; losing shares pay nothing.
     await db.batch([
@@ -465,6 +528,40 @@ async function resolve(ctx: Ctx, id: number, data: Body) {
         .bind(outcome, now(), id),
     ]);
     ctx.later(notifyResolved(ctx.env, ctx.db, id));
+    return {ok: true};
+  });
+}
+
+// Settles a question with several answers in one go: the winning answer resolves YES and every
+// other open answer NO. (An answer can also be resolved on its own, like any market.)
+async function resolveAnswer(ctx: Ctx, id: number, data: Body) {
+  const {db} = ctx, user = account(ctx);
+  const winner = numberField(data, "answer_id", "Answer");
+  return withRetry(async () => {
+    const m = await getMarket(db, id, user.id);
+    if (!m.multi) throw new ApiError(400, "This market has no answers to pick from.");
+    if (!user.is_admin && m.group_owner !== user.id) {
+      throw new ApiError(403, m.group_id ? "Only the group's owner or the admin can resolve this." : "Only the admin can resolve markets.");
+    }
+    const {results} = await db.prepare("SELECT id, version FROM markets WHERE parent_id = ? AND status = 'open' ORDER BY id")
+      .bind(id).all<{id: number; version: number}>();
+    if (!results.some(a => a.id === winner)) throw new ApiError(400, "That answer isn't open.");
+    const ts = now();
+    await db.batch([
+      ...results.flatMap(a => {
+        const outcome = a.id === winner ? "yes" : "no";
+        return [
+          guard(db, a.id, a.version),
+          db.prepare(`UPDATE users SET balance = balance + (
+                        SELECT ${outcome} FROM positions p WHERE p.user_id = users.id AND p.market_id = ?)
+                      WHERE id IN (SELECT user_id FROM positions WHERE market_id = ?)`).bind(a.id, a.id),
+          db.prepare("UPDATE markets SET status = 'resolved', outcome = ?, resolved_at = ?, version = version + 1 WHERE id = ?")
+            .bind(outcome, ts, a.id),
+        ];
+      }),
+      db.prepare("UPDATE markets SET status = 'resolved', resolved_at = ?, version = version + 1 WHERE id = ?").bind(ts, id),
+    ]);
+    for (const a of results) ctx.later(notifyResolved(ctx.env, db, a.id));
     return {ok: true};
   });
 }
@@ -555,7 +652,7 @@ async function notifyNewMarket(env: Env, db: D1Database, id: number): Promise<vo
   const m = await db.prepare(MARKET_SELECT + " WHERE m.id = ?").bind(id).first<MarketRow>();
   if (!m) return;
   // Someone creating markets in bulk shouldn't be able to flood inboxes: only their first three an hour send email.
-  const recent = await db.prepare("SELECT COUNT(*) AS n FROM markets WHERE creator_id = ? AND created > ?")
+  const recent = await db.prepare("SELECT COUNT(*) AS n FROM markets WHERE creator_id = ? AND created > ? AND parent_id IS NULL")
     .bind(m.creator_id, now() - 3600).first<{n: number}>();
   if (recent && recent.n > 3) return;
   const {results} = await db.prepare(m.group_id
@@ -564,7 +661,7 @@ async function notifyNewMarket(env: Env, db: D1Database, id: number): Promise<vo
     : `SELECT u.email, u.unsub_token FROM users u
        WHERE ?1 IS NULL AND u.notify = 1 AND u.unsub_token IS NOT NULL AND u.id != ?2`)
     .bind(m.group_id, m.creator_id).all<{email: string; unsub_token: string}>();
-  const lines = [`${m.creator} opened a new market${m.group_id ? ` in ${m.group_name}` : ""}. It starts at 50% and trading closes ${dateText(m.closes_at)}.`];
+  const lines = [`${m.creator} opened a new market${m.group_id ? ` in ${m.group_name}` : ""}. ${m.multi ? "It has several answers to bet on, and trading" : "It starts at 50% and trading"} closes ${dateText(m.closes_at)}.`];
   if (m.description) lines.push(oneLine(m.description).slice(0, 300));
   const out = await sendEmails(env, results.map(u => ({
     to: u.email, token: u.unsub_token, subject: `New market: ${m.question}`,
@@ -711,13 +808,13 @@ async function createGroup(ctx: Ctx, data: Body) {
 async function groupDetail(ctx: Ctx, id: number) {
   const g = await getGroup(ctx, id), uid = uidOf(ctx);
   const [mk, mem] = await ctx.db.batch<MarketRow & {user_id: number}>([
-    ctx.db.prepare(MARKET_SELECT + " WHERE m.group_id = ? ORDER BY m.status = 'open' DESC, m.created DESC").bind(id),
+    ctx.db.prepare(MARKET_SELECT + " WHERE m.group_id = ? ORDER BY m.id").bind(id),
     ctx.db.prepare("SELECT user_id FROM group_members WHERE group_id = ?").bind(id),
   ]);
   const ids = new Set(mem!.results.map(r => r.user_id));
   return {
     group: groupJson(g, uid),
-    markets: mk!.results.map(marketJson),
+    markets: nest(mk!.results),
     leaderboard: (await ranking(ctx.db)).filter(r => ids.has(r.id)),
     start_balance: START_BALANCE,
   };
@@ -771,6 +868,7 @@ const ROUTES: Route[] = [ // method, path pattern, handler, who
   ["GET", /^\/api\/markets\/(\d+)$/, marketDetail, PUBLIC],
   ["POST", /^\/api\/markets\/(\d+)\/trade$/, trade, ACCOUNT],
   ["POST", /^\/api\/markets\/(\d+)\/resolve$/, resolve, ACCOUNT],
+  ["POST", /^\/api\/markets\/(\d+)\/resolve-answer$/, resolveAnswer, ACCOUNT],
   ["POST", /^\/api\/markets\/(\d+)\/comments$/, addComment, ACCOUNT],
   ["POST", /^\/api\/comments\/(\d+)\/delete$/, deleteComment, ACCOUNT],
   ["GET", /^\/api\/portfolio$/, portfolio, ACCOUNT],
@@ -880,11 +978,26 @@ async function publicMarket(db: D1Database, id: number): Promise<MarketRow | nul
 /** What a shared link should say about itself. */
 interface Preview { title: string; description: string; image?: string; }
 
+// For a question with several answers: how many, which leads, and which won (if settled that way).
+async function answersOf(db: D1Database, mk: MarketRow) {
+  const {results} = await db.prepare("SELECT answer, b, q_yes, q_no, status, outcome FROM markets WHERE parent_id = ?").bind(mk.id)
+    .all<Pick<MarketRow, "answer" | "b" | "q_yes" | "q_no" | "status" | "outcome">>();
+  const open = results.filter(a => a.status === "open").map(a => ({answer: a.answer ?? "", p: priceYes(a.b, a.q_yes, a.q_no)}))
+    .sort((a, b) => b.p - a.p);
+  return {count: results.length, top: open[0] ?? null, winner: results.find(a => a.outcome === "yes")?.answer ?? null};
+}
+
 async function previewFor(env: Env, path: string): Promise<Preview | null> {
   const m = path.match(/^\/(m|g)\/(\d{1,15})$/), inv = path.match(/^\/i\/([a-z]{16})$/);
   if (m && m[1] === "m") {
     const mk = await publicMarket(env.DB, Number(m[2]));
     if (!mk) return null;
+    if (mk.multi) {
+      const a = await answersOf(env.DB, mk);
+      const lead = a.winner ? `${a.winner} won` : a.top ? `${a.top.answer} leads at ${chance(a.top.p)}` : "";
+      return {title: mk.question, description: `${a.count} answers${lead ? " · " + lead : ""}${a.winner ? "" : " · " + deadlineText(mk)} · Cauldet, the CMU prediction market`,
+              image: `/og/m/${mk.id}.png`};
+    }
     const odds = mk.status === "resolved" ? `Resolved ${(mk.outcome ?? "").toUpperCase()}` : `${chance(priceYes(mk.b, mk.q_yes, mk.q_no))} chance of YES`;
     const when = mk.status === "resolved" ? "" : ` · ${deadlineText(mk)}`;
     return {title: mk.question, description: `${odds}${when} · ${mk.traders} trader${mk.traders === 1 ? "" : "s"} · Cauldet, the CMU prediction market`,
@@ -952,8 +1065,8 @@ function cardHtml(card: Card): string {
   }
   const p = card.p ?? 0.5, share = card.outcome ? (card.outcome === "yes" ? 1 : 0) : p;
   return head + `<div class="q${card.question.length > 90 ? " long" : ""}">${esc(card.question)}</div>
-<div class="row"><div class="big">${esc(card.outcome ? card.outcome.toUpperCase() : chance(p))}</div>
-<div class="label">${card.outcome ? "resolved" : "chance of YES"}</div><div class="when">${esc(card.when ?? "")}</div></div>
+<div class="row"><div class="big">${esc(card.big ?? (card.outcome ? card.outcome.toUpperCase() : chance(p)))}</div>
+<div class="label">${esc(card.label ?? (card.outcome ? "resolved" : "chance of YES"))}</div><div class="when">${esc(card.when ?? "")}</div></div>
 <div class="meter"><i style="width:${(share * 100).toFixed(1)}%"></i></div></body></html>`;
 }
 
@@ -965,6 +1078,13 @@ async function cardFor(env: Env, id: number): Promise<Wanted | null> {
   if (id === 0) return {card: {}, sig: "home-2"};
   const mk = await publicMarket(env.DB, id);
   if (!mk) return null;
+  if (mk.multi) { // the leading answer's odds, labelled with its name
+    const a = await answersOf(env.DB, mk);
+    const short = (t: string) => t.length > 28 ? t.slice(0, 27) + "…" : t;
+    const card: Card = a.winner ? {question: mk.question, p: 1, big: "100%", label: short(a.winner) + " won", when: `Resolved ${dateText(mk.resolved_at ?? mk.closes_at)}`}
+      : {question: mk.question, p: a.top?.p ?? 0.5, label: a.top ? short(a.top.answer) + " leads" : "", when: deadlineText(mk)};
+    return {card, sig: JSON.stringify([4, card.question, card.big ?? chance(card.p ?? 0), card.label, card.when])};
+  }
   const p = priceYes(mk.b, mk.q_yes, mk.q_no);
   const card: Card = {question: mk.question, p, outcome: mk.status === "resolved" ? mk.outcome : null, when: deadlineText(mk)};
   return {card, sig: JSON.stringify([3, card.question, card.outcome || chance(p), card.when])};

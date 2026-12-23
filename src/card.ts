@@ -152,6 +152,9 @@ export interface Card {
   outcome?: "yes" | "no" | null;
   /** For example "Closes Jan 1, 2027". */
   when?: string;
+  /** Replaces the large figure, and the words beside it (for a question with several answers). */
+  big?: string;
+  label?: string;
 }
 
 export async function cardPng(card: Card): Promise<Blob> {
@@ -175,10 +178,10 @@ export async function cardPng(card: Card): Promise<Blob> {
   }
 
   const p = card.p ?? 0.5;
-  const big = card.outcome ? card.outcome.toUpperCase()
+  const big = card.big ? card.big : card.outcome ? card.outcome.toUpperCase()
     : p < 0.01 ? "<1%" : p > 0.99 ? ">99%" : Math.round(p * 100) + "%";
   text(px, big, M, 366, 24, card.outcome ? INK : RED);
-  text(px, card.outcome ? "RESOLVED" : "CHANCE OF YES", M + textWidth(big, 24) + 44, 499, 5, MUTED);
+  text(px, card.label != null ? card.label.toUpperCase() : card.outcome ? "RESOLVED" : "CHANCE OF YES", M + textWidth(big, 24) + 44, 499, 5, MUTED);
   if (card.when) { // the deadline, right-aligned above the meter
     const when = card.when.toUpperCase();
     text(px, when, W - M - textWidth(when, 4), 506, 4, INK);

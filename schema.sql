@@ -11,7 +11,11 @@ CREATE TABLE IF NOT EXISTS markets (
     status TEXT NOT NULL DEFAULT 'open', outcome TEXT,
     closes_at REAL NOT NULL, created REAL NOT NULL, resolved_at REAL,
     version INTEGER NOT NULL DEFAULT 0,
-    group_id INTEGER);  -- NULL = a campus-wide market
+    group_id INTEGER,  -- NULL = a campus-wide market
+    -- A question with several answers has multi = 1 and is never traded itself. Each answer is a
+    -- market of its own, pointing back with parent_id and carrying the answer's text.
+    multi INTEGER NOT NULL DEFAULT 0, parent_id INTEGER, answer TEXT);
+CREATE INDEX IF NOT EXISTS markets_parent ON markets (parent_id);
 CREATE TABLE IF NOT EXISTS positions (
     user_id INTEGER NOT NULL, market_id INTEGER NOT NULL,
     yes REAL NOT NULL DEFAULT 0 CHECK (yes >= -0.000001),

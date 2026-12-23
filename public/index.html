@@ -95,6 +95,18 @@
   .head { display: flex; justify-content: space-between; align-items: end; gap: 16px; margin-bottom: 8px; flex-wrap: wrap; }
   .desc { white-space: pre-wrap; }
   .warn { color: var(--accent); margin-bottom: 8px; }
+  .arow { display: flex; justify-content: space-between; gap: 12px; font-size: 14px; padding: 2px 0; }
+  .arow span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .arow.more { color: var(--muted); font-size: 13px; }
+  .answer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 16px; align-items: baseline; padding: 14px 0; border-top: 1px solid var(--line); }
+  .answer:first-of-type { border-top: 0; }
+  .answer .name { font-size: 18px; font-weight: 500; overflow-wrap: anywhere; }
+  .answer .odds { font-size: 26px; font-weight: 300; letter-spacing: -0.02em; }
+  .answer .meter { grid-column: 1 / -1; }
+  .answer:hover .name { text-decoration: underline; text-underline-offset: 3px; }
+  .crumb { margin: 0 0 6px; font-size: 14px; color: var(--muted); }
+  .crumb a:hover { color: var(--ink); }
+  [hidden] { display: none !important; }
   .cmt { padding: 14px 0; border-top: 1px solid var(--line); }
   .cmt:first-child { border-top: 0; padding-top: 2px; }
   .cmt .by { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; font-size: 13px; color: var(--muted); }

@@ -23,6 +23,8 @@ Carnegie Mellon University.
 - **Trading.** Prices start at 50% and move as people buy and sell. An
   automated market maker (LMSR) is always the other side of the trade, so a
   market works with two people in it.
+- **Several answers.** A question can have 2 to 12 answers instead of yes/no. Each answer is its own
+  YES/NO market, and picking the winner settles them all.
 - **Comments.** Each market has a discussion; a comment shows whether its author holds YES or NO.
   Authors, the admin and a group's owner can delete.
 - **Groups.** Anyone can start a group and share its invite link. A group has

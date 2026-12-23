@@ -130,6 +130,42 @@ async function run(): Promise<void> {
   r = await call("bob", "/me"); check("winner is paid one credit a share", near(r.data.user.balance, bobCash + bobYes, 1e-6), r);
   r = await call("bob", "/markets/1/trade", {side: "yes", action: "buy", amount: 10}); check("no trading after resolution", r.status === 400, r);
 
+  // --- a question with several answers: each answer is its own YES/NO market
+  r = await call("cy", "/markets", {question: "Who wins?", description: "", closes_at: closes, answers: ["Sara"]}); check("one answer isn't enough", r.status === 400, r);
+  r = await call("cy", "/markets", {question: "Who wins?", description: "", closes_at: closes, answers: ["Sara", "sara"]}); check("answers must differ", r.status === 400, r);
+  r = await call("cy", "/markets", {question: "Who wins?", description: "By vote count.", closes_at: closes, answers: ["Sara", "Omar", "Lina"]});
+  check("create a question with answers", r.status === 200, r);
+  const ev = r.data.id;
+  r = await call(null, "/markets");
+  const listed = r.data.markets.find((m: {id: number}) => m.id === ev);
+  check("the list shows the question once, with its answers at even odds", listed && listed.multi && listed.answers.length === 3
+    && listed.answers.every((a: {p_yes: number}) => near(a.p_yes, 1 / 3)) && r.data.markets.every((m: {parent_id: number | null}) => m.parent_id === null), listed);
+  const [sara, omar, lina] = [...listed.answers].sort((a: {id: number}, b: {id: number}) => a.id - b.id).map((a: {id: number}) => a.id);
+  r = await call("cy", `/markets/${ev}/trade`, {side: "yes", action: "buy", amount: 10}); check("the question itself can't be traded", r.status === 400, r);
+  r = await call("cy", `/markets/${sara}/trade`, {side: "yes", action: "buy", amount: 50}); check("an answer trades like any market", r.status === 200 && r.data.p_yes > 1 / 3, r);
+  const saraShares = r.data.shares;
+  r = await call("cy", `/markets/${omar}/trade`, {side: "yes", action: "buy", amount: 20}); check("and so does another answer", r.status === 200, r);
+  r = await call(null, `/markets/${sara}`);
+  check("an answer's page names its question", r.data.parent.id === ev && r.data.parent.question === "Who wins?" && r.data.market.answer === "Sara"
+    && r.data.market.question === "Who wins? — Sara" && near(r.data.history[0].p, 1 / 3), r.data);
+  r = await call(null, `/markets/${ev}`);
+  check("the question's page lists answers, likeliest first, with all their volume", r.data.market.answers[0].id === sara && near(r.data.market.volume, 70) && r.data.market.traders === 1, r.data.market);
+  r = await call("ada", `/markets/${ev}/resolve`, {outcome: "yes"}); check("a question isn't resolved YES or NO", r.status === 400, r);
+  r = await call("cy", `/markets/${ev}/resolve-answer`, {answer_id: sara}); check("only the admin picks the winner", r.status === 403, r);
+  r = await call("ada", `/markets/${ev}/resolve-answer`, {answer_id: 1}); check("the winner must be one of its answers", r.status === 400, r);
+  const cyCash = (await call("cy", "/me")).data.user.balance;
+  r = await call("ada", `/markets/${ev}/resolve-answer`, {answer_id: sara}); check("admin picks the winner", r.status === 200, r);
+  r = await call("cy", "/me"); check("the winning answer pays, the others don't", near(r.data.user.balance, cyCash + saraShares, 1e-6), r);
+  r = await call(null, `/markets/${ev}`);
+  check("every answer is settled", r.data.market.status === "resolved" && r.data.market.answers[0].outcome === "yes"
+    && r.data.market.answers.slice(1).every((a: {outcome: string}) => a.outcome === "no"), r.data.market);
+  r = await call("cy", `/markets/${lina}/trade`, {side: "yes", action: "buy", amount: 10}); check("no trading on a settled answer", r.status === 400, r);
+  r = await call("bob", "/markets", {question: "Secret pick?", description: "", closes_at: closes, group_id: gid, answers: ["A", "B"]});
+  const hidden = r.data.id;
+  r = await call("ada", `/markets/${hidden + 1}`); check("a private group's answers stay hidden", r.status === 404, r);
+  let evPage = await fetch(BASE + `/m/${ev}`).then(x => x.text());
+  check("a question's link preview names the winner", evPage.includes("3 answers · Sara won"), evPage.slice(0, 900));
+
   // --- comments
   r = await call(null, "/markets/1/comments", {body: "hi"}); check("visitor can't comment", r.status === 401, r);
   r = await call("cy", "/markets/1/comments", {body: "   "}); check("blank comment refused", r.status === 400, r);

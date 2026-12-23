@@ -375,7 +375,6 @@ async function marketView(id: string): Promise<HTMLElement> {
     const outcome = m.outcomes[state.index]!;
     const held = position[outcome.id] ?? 0;
     // At the price limit a trade still fills, at the limit's flat price, without moving the market.
-    // Only a buy in a market with three or more outcomes can have nothing left to fill (see tradeLimits).
     const {buyCredits: fits, flatBuy} = tradeLimits(m.b, values, state.index);
     const canBuy = flatBuy || fits >= .01;
     const input = h("input", {type: "number", min: "0", step: "any", inputmode: "decimal",

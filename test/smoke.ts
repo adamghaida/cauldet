@@ -189,8 +189,8 @@ async function run(): Promise<void> {
   const oversized = await call("ada", "/markets", {...create, question: "Who wins the regional tournament?", outcomes: ["A", "B", "C", "D"]});
   const bobAvailable = (await call("bob", "/me")).data.user.balance;
   r = await call("bob", `/markets/${oversized.data.id}/trade`, {side: "o4", action: "buy", amount: Math.min(bobAvailable, 999)});
-  check("large multi outcome buy protects the least probable outcomes", r.status === 200
-    && near(r.data.prices[3], .97) && near(Math.min(...r.data.prices), .01) && r.data.unspent > 0, r);
+  check("a large multi outcome buy stops at 99% and fills the rest at the flat price", r.status === 200
+    && near(r.data.prices[3], .99, 1e-9) && near(r.data.prices.reduce((sum: number, p: number) => sum + p, 0), 1) && r.data.unspent === 0, r);
 
   // --- public depth and CSV were removed
   r = await call(null, multi);
@@ -507,10 +507,19 @@ async function run(): Promise<void> {
   const eveYes = (await call("eve", `/markets/${lim}`)).data.position.yes, eveCash = (await call("eve", "/me")).data.user.balance;
   r = await call("ada", `/markets/${lim}/resolve`, {outcome: "yes"}); check("resolves", r.status === 200, r);
   r = await call("eve", "/me"); check("flat-price shares pay one credit each like any other", near(r.data.user.balance, eveCash + eveYes, 1e-6), r);
+  // with three or more outcomes too: one answer pinned near 0% must not stop anyone buying another
   r = await call("bob", "/markets", {question: "Limit with outcomes?", description: "Pick one.", closes_at: closes, type: "multi", outcomes: ["A", "B", "C"]}); const lm = r.data.id;
-  await call("gus", "/join", {name: "Gus"});
+  await call("gus", "/join", {name: "Gus"}); await call("hal", "/join", {name: "Hal"});
   r = await call("gus", `/markets/${lm}/trade`, {side: "o1", action: "buy", amount: 900});
-  check("with three or more outcomes a buy still stops at the limit", r.status === 200 && r.data.unspent > 100 && r.data.warning === null, r);
+  check("an all-in buy on one of several outcomes spends it all and stops at 99%", r.status === 200 && r.data.unspent === 0 && near(r.data.credits, 900) && near(r.data.prices[0], .99, 1e-9), r);
+  for (const side of ["o1", "o2", "o3"]) {
+    r = await call("hal", `/markets/${lm}/trade`, {side, action: "buy", amount: 20});
+    check(`every outcome can still be bought (${side})`, r.status === 200 && r.data.shares > 0 && near(r.data.credits, 20), r);
+  }
+  const halB = (await call("hal", `/markets/${lm}`)).data.position.o2, halCash = (await call("hal", "/me")).data.user.balance;
+  r = await call("hal", `/markets/${lm}/trade`, {side: "o2", action: "sell", amount: halB});
+  check("buying an outcome under 1% and selling it straight back makes nothing", r.status === 200 && -r.data.credits <= 20 + 1e-9, r);
+  r = await call("hal", "/me"); check("so the balance is no higher than before the round trip", r.data.user.balance <= halCash + 20 + 1e-9, r);
 
   // --- a leftover under 0.01 shares can still be sold, so it never blocks the other side
   r = await call("bob", "/markets", {question: "Dust check?", description: "", closes_at: closes}); const dust = r.data.id;

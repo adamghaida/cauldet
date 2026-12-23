@@ -11,17 +11,16 @@ export function prices(b: number, outcomes: Outcome[]): number[] {
   return weights.map(weight => weight / total);
 }
 
+// How far a trade can move this outcome's price: a buy up to 99%, a sale down to 1%. Past that the
+// rest of the trade fills at a flat price (see buyFill and sellFill), so `flatBuy` is always true.
+// Buying one outcome scales the others down together. They are allowed to fall under 1%: holding them
+// to it would let whoever pushes one outcome to 1% stop everyone from buying any other.
 export function tradeLimits(b: number, values: number[], index: number) {
   const current = values[index]!;
-  const others = values.filter((_, i) => i !== index);
-  // Buying scales every other probability down by the same factor.
-  const ceiling = Math.min(.99, 1 - .01 * (1 - current) / Math.min(...others));
   const logOdds = (p: number) => Math.log(p / (1 - p));
-  const buyShares = b * Math.max(0, logOdds(ceiling) - logOdds(current));
+  const buyShares = b * Math.max(0, logOdds(.99) - logOdds(current));
   const sellShares = b * Math.max(0, logOdds(current) - logOdds(.01));
-  // flatBuy: the ceiling is the 99% cap itself, which is always so in a yes/no market. With three or
-  // more outcomes a buy stops earlier, when it would push the least likely other outcome under 1%.
-  return {buyCredits: tradeCost(b, current, buyShares), sellShares, flatBuy: ceiling >= .99 - 1e-12};
+  return {buyCredits: tradeCost(b, current, buyShares), sellShares, flatBuy: true};
 }
 
 // No trade moves a price past 1% or 99%, but nobody is locked out at the limit either. A trade moves
@@ -35,7 +34,7 @@ type Fill = {moved: number; flat: number; credits: number; shares: number};
 export function buyFill(b: number, values: number[], index: number, credits: number): Fill {
   const p = values[index]!;
   if (p < PRICE_FLOOR - 1e-12) {
-    // An old market may already sit under 1%. Shares there cost the floor price of 0.01, not the
+    // An outcome can sit under 1% (pushed there by buying of the others). Shares there cost the floor price of 0.01, not the
     // market maker's lower one, until the price is back at 1%: otherwise they could be bought for
     // less than the 0.01 a flat sale pays. These shares still move the price.
     const logOdds = (x: number) => Math.log(x / (1 - x));
@@ -55,7 +54,7 @@ export function buyFill(b: number, values: number[], index: number, credits: num
 }
 
 export function sellFill(b: number, values: number[], index: number, shares: number) {
-  // An old market may already sit under 1%. Paying the flat 0.01 there would beat the market's own
+  // An outcome can sit under 1%. Paying the flat 0.01 there would beat the market's own
   // price, so those sales go through the market maker in full.
   const under = values[index]! < PRICE_FLOOR - 1e-12;
   const moved = under ? shares : Math.min(shares, Math.max(0, tradeLimits(b, values, index).sellShares));

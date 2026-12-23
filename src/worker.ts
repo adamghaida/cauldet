@@ -516,8 +516,6 @@ async function trade(ctx: Ctx, id: number, data: Body) {
       if (amount < 1) throw new ApiError(400, "Minimum buy is 1 credit.");
       if (amount > balance + 1e-9) throw new ApiError(400, "You don't have that many credits.");
       const fill = buyFill(m.b, values, index, Math.min(amount, balance));
-      // Only a market with three or more outcomes can leave nothing to buy: see tradeLimits.
-      if (fill.credits < .01) throw new ApiError(400, "This outcome is at the market's price limit.");
       ({shares, credits, moved, flat} = fill);
     } else {
       // At least 0.01 shares, unless it is everything they hold: a smaller leftover must stay sellable,

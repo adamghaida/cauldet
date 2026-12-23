@@ -227,7 +227,7 @@ npm run deploy
 
 For a new database, run `npm run db:remote` instead of applying historical
 migrations. For existing local data, use `--local` in the migration commands.
-The first account to pick a display name is an admin. To add more, set `ADMIN_ANDREW_IDS` to a comma-separated list of Andrew IDs.
+The first account to pick a display name is an admin. Admins can make other people moderators or admins from the Admin page, which also has the tools to suspend accounts, fix or cancel markets, undo a person's trades, and delete comments and chat messages; every action there is logged. To add more, set `ADMIN_ANDREW_IDS` to a comma-separated list of Andrew IDs.
 Only those signed-in accounts can access the administration tools. The initial
 portfolio read replays only that account's executions. Public group previews
 served before an access change may still be cached by third parties.

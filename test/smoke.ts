@@ -538,6 +538,80 @@ async function run(): Promise<void> {
   check("can't buy the other side while holding one", r.status === 400 && r.data.error.includes("one position per market"), r);
   r = await call("cy", `/markets/${hedge}/trade`, {side: "yes", action: "buy", amount: 10}); check("adding to the side held is fine", r.status === 200, r);
 
+  // --- the admin dashboard: roles, suspension, and the admin actions
+  await call("mia", "/join", {name: "Mia"}); await call("ned", "/join", {name: "Ned"});
+  const idFor = async (who: string) => (await call(who, "/me")).data.user.id;
+  const [miaId, nedId] = [await idFor("mia"), await idFor("ned")];
+  r = await call("ada", "/me"); check("an admin's role is admin", r.data.user.role === "admin" && r.data.user.suspended === false, r.data.user);
+  r = await call("ned", "/admin/overview"); check("the dashboard is for staff only", r.status === 403, r);
+  r = await call("ned", `/admin/users/${miaId}/role`, {role: "moderator"}); check("only an admin grants roles", r.status === 403, r);
+  r = await call("ada", `/admin/users/${adaId}/role`, {role: "user"}); check("you can't change your own role", r.status === 400, r);
+  r = await call("ada", `/admin/users/${miaId}/role`, {role: "owner"}); check("unknown roles are refused", r.status === 400, r);
+  r = await call("ada", `/admin/users/${miaId}/role`, {role: "moderator"}); check("admin makes a moderator", r.status === 200, r);
+  r = await call("mia", "/me"); check("who is told their role", r.data.user.role === "moderator" && r.data.user.is_admin === false, r.data.user);
+  r = await call("mia", "/admin/users"); check("a moderator sees people but no emails", r.status === 200 && r.data.users.length > 3 && r.data.users.every((u: {email: string | null}) => u.email === null), r.data);
+  r = await call("mia", `/admin/users/${nedId}/role`, {role: "moderator"}); check("a moderator can't grant roles", r.status === 403, r);
+  r = await call("mia", "/admin/test-email", {}); check("or use admin-only tools", r.status === 403, r);
+  // moderating comments
+  r = await call("ned", "/markets", {question: "Mod target?", description: "", closes_at: closes}); const tgt = r.data.id;
+  r = await call("ada", `/markets/${tgt}/comments`, {body: "rude words"});
+  r = await call("mia", `/comments/${r.data.id}/delete`, {}); check("a moderator deletes anyone's comment", r.status === 200, r);
+  // editing a market
+  r = await call("ned", `/admin/markets/${tgt}/edit`, {question: "Hacked"}); check("only staff edit a market", r.status === 403, r);
+  r = await call("mia", `/admin/markets/${tgt}/edit`, {question: "Moderated target?", description: "Clearer criteria."}); check("a moderator fixes the wording", r.status === 200, r);
+  r = await call(null, `/markets/${tgt}`); check("and it shows", r.data.market.question === "Moderated target?" && r.data.market.description === "Clearer criteria.", r.data.market);
+  // suspension
+  r = await call("mia", `/admin/users/${adaId}/suspend`, {suspended: true}); check("a moderator can't suspend staff or the founder", r.status === 400 || r.status === 403, r);
+  r = await call("mia", `/admin/users/${miaId}/suspend`, {suspended: true}); check("or themselves", r.status === 400, r);
+  r = await call("mia", `/admin/users/${nedId}/suspend`, {suspended: true, reason: "spam"}); check("a moderator suspends an account", r.status === 200, r);
+  r = await call("ned", `/markets/${tgt}/trade`, {side: "yes", action: "buy", amount: 10}); check("a suspended account can't trade", r.status === 403 && r.data.error.includes("suspended"), r);
+  r = await call("ned", `/markets/${tgt}/comments`, {body: "let me in"}); check("or comment", r.status === 403, r);
+  r = await call("ned", "/markets"); check("but can still look", r.status === 200, r);
+  r = await call("mia", `/admin/users/${nedId}/suspend`, {suspended: false}); r = await call("ned", `/markets/${tgt}/trade`, {side: "yes", action: "buy", amount: 40});
+  check("lifting it restores trading", r.status === 200, r);
+  // cancelling
+  r = await call("mia", `/admin/markets/${tgt}/cancel`, {reason: "duplicate"}); check("a moderator can't cancel a traded market", r.status === 403, r);
+  r = await call("ned", "/markets", {question: "Empty one?", description: "", closes_at: closes}); const empty = r.data.id;
+  r = await call("mia", `/admin/markets/${empty}/cancel`, {reason: "duplicate"}); check("but removes one nobody traded", r.status === 200 && r.data.trades === 0, r);
+  r = await call(null, `/markets/${empty}`); check("which is then gone", r.status === 404, r);
+  // undoing one person's trades
+  r = await call("mia", `/markets/${tgt}/trade`, {side: "no", action: "buy", amount: 25});
+  const mktBefore = (await call(null, `/markets/${tgt}`)).data.market, nedCashNow = (await call("ned", "/me")).data.user.balance;
+  r = await call("mia", `/admin/markets/${tgt}/undo-trades`, {user_id: nedId}); check("only an admin undoes trades", r.status === 403, r);
+  r = await call("ada", `/admin/markets/${tgt}/undo-trades`, {user_id: nedId}); check("admin undoes one person's trades", r.status === 200 && near(r.data.refunded, 40), r);
+  r = await call("ned", "/me"); check("they get back what they put in", near(r.data.user.balance, nedCashNow + 40, 1e-6), r);
+  r = await call("ned", `/markets/${tgt}`); check("their holding is gone", r.data.position.yes === 0 && r.data.trades.every((x: {name: string}) => x.name !== "Ned"), r.data.position);
+  check("and the price is as if they never traded", near(r.data.market.q_yes, 0, 1e-6) && near(r.data.market.q_no, mktBefore.q_no, 1e-6) && r.data.market.p_yes < mktBefore.p_yes, r.data.market);
+  // cancelling a traded market refunds everyone
+  const miaCashNow = (await call("mia", "/me")).data.user.balance;
+  r = await call("ada", `/admin/markets/${tgt}/cancel`, {reason: "badly worded"}); check("admin cancels a traded market", r.status === 200 && r.data.trades === 1 && near(r.data.refunded, 25), r);
+  r = await call("mia", "/me"); check("and everyone is refunded", near(r.data.user.balance, miaCashNow + 25, 1e-6), r);
+  r = await call("ned", "/markets", {question: "Already settled?", description: "", closes_at: closes}); const settled = r.data.id;
+  await call("ada", `/markets/${settled}/resolve`, {outcome: "yes"});
+  r = await call("ada", `/admin/markets/${settled}/cancel`, {reason: "too late"}); check("a resolved market can't be cancelled", r.status === 400, r);
+  // undoing trades in a market with several outcomes
+  r = await call("ned", "/markets", {question: "Undo with outcomes?", description: "Pick one.", closes_at: closes, type: "multi", outcomes: ["A", "B", "C"]}); const und = r.data.id;
+  await call("mia", `/markets/${und}/trade`, {side: "o1", action: "buy", amount: 30});
+  const evenOdds = (await call(null, `/markets/${und}`)).data.market.outcomes.map(() => 1 / 3);
+  const nedBefore = (await call("ned", "/me")).data.user.balance;
+  r = await call("ned", `/markets/${und}/trade`, {side: "o2", action: "buy", amount: 50});
+  r = await call("ada", `/admin/markets/${und}/undo-trades`, {user_id: nedId}); check("undo works with several outcomes", r.status === 200 && near(r.data.refunded, 50), r);
+  r = await call("ned", "/me"); check("and returns the credits", near(r.data.user.balance, nedBefore, 1e-6), r);
+  r = await call("ada", `/admin/markets/${und}/undo-trades`, {user_id: miaId});
+  r = await call(null, `/markets/${und}`); check("with everyone undone the odds are even again", r.data.market.outcomes.every((o: {price: number}, n: number) => near(o.price, evenOdds[n], 1e-9)), r.data.market.outcomes);
+  r = await call("ned", "/portfolio"); check("the portfolio still loads after an undo", r.status === 200, r);
+  // moderating the general chat
+  r = await call("ned", "/chat/general", {message: "buy my course notes"}); const chatId = r.data.id;
+  r = await call("ned", `/admin/chat/${chatId}/delete`, {}); check("only staff delete chat messages", r.status === 403, r);
+  r = await call("mia", `/admin/chat/${chatId}/delete`, {}); check("a moderator deletes a chat message", r.status === 200, r);
+  r = await call("mia", "/chat/general"); check("which is then gone", r.data.messages.every((m: {id: number}) => m.id !== chatId), r.data.messages);
+  // the log
+  r = await call("mia", "/admin/overview");
+  check("every action is logged, with who did it", r.status === 200 && r.data.log.length >= 8
+    && r.data.log.some((l: {actor: string; action: string}) => l.actor === "Ada" && l.action === "undid trades")
+    && r.data.log.some((l: {actor: string; action: string; target: string}) => l.actor === "Mia" && l.action === "suspended" && l.target === "Ned"), r.data.log);
+  r = await call("ada", `/admin/users/${miaId}/role`, {role: "user"}); r = await call("mia", "/admin/overview"); check("a removed moderator loses access", r.status === 403, r);
+
   // --- pages
   let page = await fetch(BASE + "/m/1").then(x => x.text());
   check("market page carries its own preview title", page.includes('property="og:title" content="Rain tomorrow?"'), page.slice(0, 600));

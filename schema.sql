@@ -4,7 +4,9 @@ CREATE TABLE IF NOT EXISTS users (
     is_admin INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL,
     notify INTEGER NOT NULL DEFAULT 1,  -- 0 = no notification emails
     anonymous_mode INTEGER NOT NULL DEFAULT 0 CHECK (anonymous_mode IN (0, 1)),
-    unsub_token TEXT);                  -- the secret in this person's unsubscribe link
+    unsub_token TEXT,                   -- the secret in this person's unsubscribe link
+    role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'moderator', 'admin')),  -- is_admin = (role = 'admin')
+    suspended INTEGER NOT NULL DEFAULT 0);  -- 1 = can look, but not trade, post or create
 CREATE TABLE IF NOT EXISTS profiles (
     user_id INTEGER PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
     bio TEXT NOT NULL DEFAULT '', class_year INTEGER, major TEXT NOT NULL DEFAULT '',
@@ -38,7 +40,8 @@ CREATE TABLE IF NOT EXISTS trades (
     anonymous INTEGER NOT NULL DEFAULT 0 CHECK (anonymous IN (0, 1)),
     prices_after_json TEXT,
     peer INTEGER NOT NULL DEFAULT 0 CHECK (peer IN (0, 1)),
-    flat REAL NOT NULL DEFAULT 0);
+    flat REAL NOT NULL DEFAULT 0,
+    moved REAL);  -- shares that went through the market maker (so a trade can be undone); NULL on old trades
 CREATE INDEX IF NOT EXISTS trades_market ON trades (market_id, id);
 CREATE TABLE IF NOT EXISTS outcome_positions (
     user_id INTEGER NOT NULL, market_id INTEGER NOT NULL, outcome_id TEXT NOT NULL,
@@ -118,3 +121,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     message TEXT NOT NULL CHECK (length(message) BETWEEN 1 AND 1000),
     ts REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS chat_messages_room ON chat_messages (group_id, id);
+-- Every action taken from the admin dashboard: who, what, to what.
+CREATE TABLE IF NOT EXISTS admin_log (
+    id INTEGER PRIMARY KEY, actor_id INTEGER NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '', created REAL NOT NULL);

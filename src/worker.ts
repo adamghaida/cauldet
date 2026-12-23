@@ -5,7 +5,7 @@
 
 import {applyExecutions, positionKey, type Basis, type Execution} from "./portfolio.ts";
 import {cardPng, type Card} from "./card.ts";
-import {binaryOutcomes, buyFill, MAX_OUTCOMES, prices, sellFill, type Outcome} from "../shared/lmsr.ts";
+import {binaryOutcomes, buyFill, MAX_OUTCOMES, PRICE_FLOOR, prices, sellFill, type Outcome} from "../shared/lmsr.ts";
 
 // Buying at the limit's flat price is nearly risk-free, so it is counted. Past this many credits of it
 // in a week the buyer is warned, and the admin's People page shows the figure.
@@ -30,7 +30,12 @@ class ApiError extends Error {
 interface UserRow {
   id: number; email: string; name: string; balance: number; is_admin: number; created: number;
   notify: number; anonymous_mode: number; unsub_token: string | null;
+  /** What they may do on the admin dashboard. An admin (the first account, anyone made one there, or a configured Andrew ID) always has role "admin". */
+  role: Role;
+  /** 1 = may look but not trade, post or create. */
+  suspended: number;
 }
+type Role = "user" | "moderator" | "admin";
 
 /** A row of `markets`, plus what MARKET_SELECT joins on. */
 interface MarketRow {
@@ -195,7 +200,7 @@ async function identify(request: Request, env: Env, domain: string): Promise<str
 }
 
 const userJson = (u: UserRow) => ({id: u.id, name: u.name, email: u.email, balance: u.balance, is_admin: !!u.is_admin,
-                        notify: u.notify !== 0, anonymous_mode: u.anonymous_mode !== 0});
+                        role: u.role, suspended: !!u.suspended, notify: u.notify !== 0, anonymous_mode: u.anonymous_mode !== 0});
 
 // An admin is the first account ever made, or anyone whose Andrew ID is listed in ADMIN_ANDREW_IDS.
 // The list adds admins; it never takes the first account's access away, so leaving it unset
@@ -301,8 +306,9 @@ async function join(ctx: Ctx, data: Body) {
   const name = textField(data, "name", 2, 40, "Display name");
   try {
     await ctx.db.prepare(
-      `INSERT INTO users (email, name, balance, is_admin, created, unsub_token)
-       VALUES (?, ?, ?, MAX((SELECT COUNT(*) = 0 FROM users), ?), ?, lower(hex(randomblob(16))))`)
+      `INSERT INTO users (email, name, balance, is_admin, role, created, unsub_token)
+       VALUES (?1, ?2, ?3, MAX((SELECT COUNT(*) = 0 FROM users), ?4),
+               CASE WHEN ?4 OR (SELECT COUNT(*) = 0 FROM users) THEN 'admin' ELSE 'user' END, ?5, lower(hex(randomblob(16))))`)
       .bind(ctx.email, name, START_BALANCE, Number(isConfiguredAdmin(ctx.env, ctx.email)), now()).run();
   } catch (e) {
     if (messageOf(e).includes("UNIQUE")) throw new ApiError(409, "You already have an account.");
@@ -356,7 +362,7 @@ async function marketDetail(ctx: Ctx, id: number) {
     ) ORDER BY id`).bind(uid, id),
   ]);
   const market = marketJson(m);
-  const moderator = !!ctx.user && (!!ctx.user.is_admin || m.group_owner === uid);
+  const moderator = !!ctx.user && (ctx.user.role !== "user" || m.group_owner === uid);
   const held = Object.fromEntries(pos!.results.map(row => [String(row.outcome_id), Number(row.shares)]));
   return {
     market,
@@ -474,11 +480,12 @@ async function addComment(ctx: Ctx, id: number, data: Body) {
 
 async function deleteComment(ctx: Ctx, id: number) {
   const {db} = ctx, user = account(ctx);
-  const result = await db.prepare(`DELETE FROM comments WHERE id = ?1 AND EXISTS (
+  const gone = await db.prepare(`DELETE FROM comments WHERE id = ?1 AND EXISTS (
     SELECT 1 FROM markets m LEFT JOIN groups g ON g.id = m.group_id WHERE m.id = comments.market_id
     AND ${visibleTo("?2")} AND (comments.user_id = ?2 OR g.owner_id = ?2 OR ?3)
-  )`).bind(id, user.id, user.is_admin).run();
-  if (!result.meta.changes) throw new ApiError(404, "Comment unavailable.");
+  ) RETURNING user_id, market_id, body`).bind(id, user.id, Number(user.role !== "user")).first<{user_id: number; market_id: number; body: string}>();
+  if (!gone) throw new ApiError(404, "Comment unavailable.");
+  if (gone.user_id !== user.id && user.role !== "user") await record(ctx, "deleted a comment", `comment ${id} in market ${gone.market_id}`, gone.body.slice(0, 200));
   return {ok: true};
 }
 
@@ -545,14 +552,14 @@ async function executeFill(db: D1Database, m: MarketRow, uid: number, side: stri
       .bind(outcomes[0]!.quantity, outcomes[1]!.quantity, id);
   await db.batch([
     guard(db, id, m.version, uid, true),
-    ...executionWrites(db, m, uid, side, shares, credits, anonymous, after, now(), flat),
+    ...executionWrites(db, m, uid, side, shares, credits, anonymous, after, now(), flat, moved),
     marketWrite,
   ]);
   return after;
 }
 
 function executionWrites(db: D1Database, m: MarketRow, uid: number, side: string, shares: number, credits: number,
-                         anonymous: boolean, pricesAfter: number[], ts: number, flat = 0) {
+                         anonymous: boolean, pricesAfter: number[], ts: number, flat = 0, moved = shares) {
   const id = m.id;
   const positionWrites = m.outcomes_json ? [
     db.prepare(`INSERT INTO outcome_positions (user_id, market_id, outcome_id, shares)
@@ -567,10 +574,10 @@ function executionWrites(db: D1Database, m: MarketRow, uid: number, side: string
     ...(credits > 0 ? [creditGuard(db, uid, credits)] : []),
     db.prepare("UPDATE users SET balance = balance - ? WHERE id = ?").bind(credits, uid),
     ...positionWrites,
-    db.prepare(`INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts, anonymous, prices_after_json, flat)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    db.prepare(`INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts, anonymous, prices_after_json, flat, moved)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .bind(uid, id, side, shares, credits, m.outcomes_json ? 0 : pricesAfter[0]!, ts, Number(anonymous),
-        m.outcomes_json ? JSON.stringify(pricesAfter) : null, flat),
+        m.outcomes_json ? JSON.stringify(pricesAfter) : null, flat, moved),
   ];
 }
 
@@ -1127,21 +1134,221 @@ async function unsubscribe(request: Request, env: Env, url: URL): Promise<Respon
 <form method="POST"><button style="font:inherit;background:#c41230;color:#fff;border:0;padding:12px 20px;cursor:pointer">Unsubscribe</button></form>`);
 }
 
-// Admin only: every account with its email. Emails are shown to nobody else.
+// ---- admin dashboard ------------------------------------------------------------------
+// Two staff roles. A moderator keeps the place tidy: deletes comments, fixes a market's wording,
+// removes markets nobody has traded, suspends accounts. An admin can also do whatever moves credits
+// or power: cancel a traded market, undo someone's trades, resolve, change roles, see emails.
+// Every action is written to admin_log.
+
+function staff(ctx: Ctx): UserRow {
+  const user = account(ctx);
+  if (user.role === "user") throw new ApiError(403, "Only moderators and admins can do this.");
+  return user;
+}
+function adminOnly(ctx: Ctx): UserRow {
+  const user = account(ctx);
+  if (user.role !== "admin") throw new ApiError(403, "Only an admin can do this.");
+  return user;
+}
+
+const record = (ctx: Ctx, action: string, target: string, detail = "") => ctx.db.prepare(
+  "INSERT INTO admin_log (actor_id, action, target, detail, created) VALUES (?, ?, ?, ?, ?)")
+  .bind(account(ctx).id, action, target, detail, now()).run();
+
+// The first account ever made. Its role and standing can't be changed from the dashboard.
+const founderId = (db: D1Database) => db.prepare("SELECT MIN(id) AS id FROM users").first<number>("id");
+
+// Staff: everyone, with what staff need to judge an account. Emails go to admins only.
 async function adminUsers(ctx: Ctx) {
-  if (!account(ctx).is_admin) throw new ApiError(403, "Only the admin can see this.");
-  type Row = Pick<UserRow, "id" | "name" | "email" | "is_admin" | "created" | "notify"> & {trades: number; last_trade: number | null; groups: number; limit_buys: number};
-  const [{results}, board] = [await ctx.db.prepare(
-    `SELECT u.id, u.name, u.email, u.is_admin, u.created, u.notify,
+  const me = staff(ctx);
+  type Row = Pick<UserRow, "id" | "name" | "email" | "is_admin" | "created" | "notify" | "role" | "suspended"> & {trades: number; last_trade: number | null; groups: number; limit_buys: number};
+  const [{results}, board, founder] = [await ctx.db.prepare(
+    `SELECT u.id, u.name, u.email, u.is_admin, u.role, u.suspended, u.created, u.notify,
             (SELECT COUNT(*) FROM trades t WHERE t.user_id = u.id) AS trades,
             (SELECT MAX(ts) FROM trades t WHERE t.user_id = u.id) AS last_trade,
             (SELECT COUNT(*) FROM group_members gm WHERE gm.user_id = u.id) AS groups,
             COALESCE((SELECT SUM(flat) FROM trades t WHERE t.user_id = u.id AND t.ts > ?), 0) AS limit_buys
-     FROM users u ORDER BY u.created`).bind(now() - LIMIT_BUY_WINDOW).all<Row>(), await ranking(ctx.db, true)];
+     FROM users u ORDER BY u.created`).bind(now() - LIMIT_BUY_WINDOW).all<Row>(), await ranking(ctx.db, true), await founderId(ctx.db)];
   const worth = new Map(board.map(r => [r.id, r]));
-  return {mail_ready: mailReady(ctx.env), limit_buy_warn: LIMIT_BUY_WARN, users: results.map(u => ({...u, is_admin: isAdmin(ctx.env, u), notify: u.notify !== 0,
+  return {mail_ready: mailReady(ctx.env), limit_buy_warn: LIMIT_BUY_WARN, my_role: me.role, users: results.map(u => ({
+    ...u, email: me.role === "admin" ? u.email : null, is_admin: isAdmin(ctx.env, u), role: isAdmin(ctx.env, u) ? "admin" as const : u.role === "admin" ? "user" as const : u.role,
+    is_configured: isConfiguredAdmin(ctx.env, u.email), suspended: !!u.suspended, notify: u.notify !== 0,
+    is_founder: u.id === founder, is_me: u.id === me.id,
     balance: worth.get(u.id)?.balance ?? 0, net_worth: worth.get(u.id)?.net_worth ?? 0}))};
 }
+
+// Staff: the numbers, every market with who has traded it, recent comments, and the action log.
+async function adminOverview(ctx: Ctx) {
+  const me = staff(ctx), db = ctx.db;
+  const [counts, markets, traders, comments, log, chat] = await db.batch<Record<string, unknown>>([
+    db.prepare(`SELECT (SELECT COUNT(*) FROM users) AS users, (SELECT COUNT(*) FROM users WHERE suspended = 1) AS suspended,
+      (SELECT COUNT(*) FROM markets WHERE status = 'open' AND multi = 0) AS open_markets,
+      (SELECT COUNT(*) FROM markets WHERE status <> 'open' AND multi = 0) AS resolved_markets,
+      (SELECT COUNT(*) FROM trades) AS trades, (SELECT COUNT(*) FROM comments) AS comments,
+      (SELECT COALESCE(SUM(balance), 0) FROM users) AS credits`),
+    db.prepare(`SELECT m.id, m.question, m.description, m.status, m.outcome, m.closes_at, m.created, m.multi, m.parent_id, m.answer,
+      m.outcomes_json IS NOT NULL AS several,
+      u.name AS creator, g.name AS group_name,
+      (SELECT COUNT(*) FROM trades t WHERE t.market_id = m.id) AS trades,
+      COALESCE((SELECT SUM(ABS(credits)) FROM trades t WHERE t.market_id = m.id), 0) AS volume
+      FROM markets m JOIN users u ON u.id = m.creator_id LEFT JOIN groups g ON g.id = m.group_id
+      ORDER BY COALESCE(m.parent_id, m.id) DESC, m.parent_id IS NOT NULL, m.id`),
+    db.prepare(`SELECT t.market_id, t.user_id, u.name, COUNT(*) AS trades, SUM(t.credits) AS spent
+      FROM trades t JOIN users u ON u.id = t.user_id GROUP BY t.market_id, t.user_id ORDER BY t.market_id, spent DESC`),
+    db.prepare(`SELECT c.id, c.market_id, m.question, c.user_id, u.name, c.body, c.created AS ts
+      FROM comments c JOIN users u ON u.id = c.user_id JOIN markets m ON m.id = c.market_id ORDER BY c.id DESC LIMIT 50`),
+    db.prepare(`SELECT l.id, u.name AS actor, l.action, l.target, l.detail, l.created AS ts
+      FROM admin_log l JOIN users u ON u.id = l.actor_id ORDER BY l.id DESC LIMIT 100`),
+    // The general chat room only: a group's own chat stays between its members.
+    db.prepare(`SELECT c.id, c.user_id, u.name, c.message AS body, c.ts FROM chat_messages c JOIN users u ON u.id = c.user_id
+      WHERE c.group_id IS NULL ORDER BY c.id DESC LIMIT 50`),
+  ]);
+  return {my_role: me.role, counts: counts!.results[0], markets: markets!.results, traders: traders!.results,
+    comments: comments!.results, log: log!.results, chat: chat!.results};
+}
+
+// Admin: make someone a moderator or an admin, or back to an ordinary account.
+async function setRole(ctx: Ctx, id: number, data: Body) {
+  const me = adminOnly(ctx), role = data.role;
+  if (role !== "user" && role !== "moderator" && role !== "admin") throw new ApiError(400, "Role must be user, moderator or admin.");
+  if (id === me.id) throw new ApiError(400, "You can't change your own role. Ask another admin.");
+  if (id === await founderId(ctx.db)) throw new ApiError(400, "The founding account's role can't be changed.");
+  const target = await ctx.db.prepare("SELECT email FROM users WHERE id = ?").bind(id).first<string>("email");
+  if (target == null) throw new ApiError(404, "No such person.");
+  if (isConfiguredAdmin(ctx.env, target)) throw new ApiError(400, "This person is an admin through the ADMIN_ANDREW_IDS setting, which can only be changed there.");
+  const who = await ctx.db.prepare("UPDATE users SET role = ?, is_admin = ? WHERE id = ? RETURNING name").bind(role, role === "admin" ? 1 : 0, id).first<string>("name");
+  if (who == null) throw new ApiError(404, "No such person.");
+  await record(ctx, `made ${role === "user" ? "an ordinary account" : role === "admin" ? "an admin" : "a moderator"}`, who);
+  return {role};
+}
+
+// Staff: stop an account trading, posting and creating (it can still look), or lift that.
+// A moderator can't suspend staff; nobody can suspend themselves or the founding account.
+async function setSuspended(ctx: Ctx, id: number, data: Body) {
+  const me = staff(ctx);
+  if (typeof data.suspended !== "boolean") throw new ApiError(400, "Bad request.");
+  const row = await ctx.db.prepare("SELECT name, role, is_admin, email FROM users WHERE id = ?").bind(id).first<{name: string; role: Role; is_admin: number; email: string}>();
+  if (!row) throw new ApiError(404, "No such person.");
+  const who = {name: row.name, role: isAdmin(ctx.env, row) ? "admin" as Role : row.role};
+  if (id === me.id) throw new ApiError(400, "You can't suspend yourself.");
+  if (id === await founderId(ctx.db)) throw new ApiError(400, "The founding account can't be suspended.");
+  if (me.role !== "admin" && who.role !== "user") throw new ApiError(403, "Only an admin can suspend a moderator or admin.");
+  await ctx.db.prepare("UPDATE users SET suspended = ? WHERE id = ?").bind(data.suspended ? 1 : 0, id).run();
+  await record(ctx, data.suspended ? "suspended" : "lifted the suspension of", who.name, typeof data.reason === "string" ? data.reason.slice(0, 300) : "");
+  return {suspended: data.suspended};
+}
+
+// Staff: fix a market's wording or closing time. For an answer or sub-market, `answer` is its own text.
+async function editMarket(ctx: Ctx, id: number, data: Body) {
+  staff(ctx);
+  const db = ctx.db;
+  const m = await db.prepare("SELECT id, question, description, closes_at, parent_id, answer FROM markets WHERE id = ?").bind(id)
+    .first<Pick<MarketRow, "id" | "question" | "description" | "closes_at" | "parent_id" | "answer">>();
+  if (!m) throw new ApiError(404, "No such market.");
+  const description = data.description === undefined ? m.description : textField(data, "description", 0, 2000, "Resolution criteria");
+  const writes: D1PreparedStatement[] = [];
+  let what = m.question;
+  if (m.parent_id != null) { // an answer or sub-market: its question is "Parent — Answer"
+    const answer = data.answer === undefined ? m.answer ?? "" : textField(data, "answer", 1, 60, "Name");
+    const parent = await db.prepare("SELECT question FROM markets WHERE id = ?").bind(m.parent_id).first<string>("question");
+    what = `${parent} — ${answer}`;
+    writes.push(db.prepare("UPDATE markets SET answer = ?, question = ?, description = ? WHERE id = ?").bind(answer, what, description, id));
+  } else {
+    const question = data.question === undefined ? m.question : textField(data, "question", 1, 500, "Question");
+    const closesAt = data.closes_at === undefined ? m.closes_at : numberField(data, "closes_at", "Closing time");
+    what = question;
+    writes.push(db.prepare("UPDATE markets SET question = ?, description = ?, closes_at = ? WHERE id = ?").bind(question, description, closesAt, id),
+      db.prepare("UPDATE markets SET question = ? || ' — ' || answer, closes_at = ? WHERE parent_id = ?").bind(question, closesAt, id));
+  }
+  // Its link-preview picture is out of date now.
+  writes.push(db.prepare("DELETE FROM cards WHERE id = ?1 OR id IN (SELECT id FROM markets WHERE parent_id = ?1)").bind(id));
+  await db.batch(writes);
+  await record(ctx, "edited a market", `market ${id}`, m.question === what ? "wording or closing time" : `"${m.question}" → "${what}"`);
+  return {ok: true};
+}
+
+// Removes an open market as if it never ran: everyone gets back exactly what they put in, and the
+// market, anything under it, its trades, holdings and comments are deleted. Staff may do this to a
+// market nobody has traded (a duplicate, spam); once credits have moved it takes an admin.
+async function cancelMarket(ctx: Ctx, id: number, data: Body) {
+  const me = staff(ctx), db = ctx.db;
+  const reason = textField(data, "reason", 3, 300, "Reason");
+  const IDS = "(SELECT id FROM markets WHERE id = ?1 OR parent_id = ?1)";
+  const m = await db.prepare(`SELECT question, (SELECT COUNT(*) FROM markets WHERE id IN ${IDS} AND status <> 'open') AS settled,
+      (SELECT COUNT(*) FROM trades WHERE market_id IN ${IDS}) AS trades,
+      (SELECT COALESCE(SUM(credits), 0) FROM trades WHERE market_id IN ${IDS}) AS refunded
+    FROM markets WHERE id = ?1`).bind(id).first<{question: string; settled: number; trades: number; refunded: number}>();
+  if (!m) throw new ApiError(404, "No such market.");
+  if (m.settled) throw new ApiError(400, "Part of this market is already resolved and paid out, so it can't be cancelled.");
+  if (m.trades > 0 && me.role !== "admin") throw new ApiError(403, "This market has trades. Only an admin can cancel it and refund them.");
+  // The refund is worked out inside the batch, from the trades as they stand at that moment.
+  await db.batch([
+    db.prepare(`UPDATE users SET balance = balance + (SELECT SUM(t.credits) FROM trades t WHERE t.user_id = users.id AND t.market_id IN ${IDS})
+      WHERE id IN (SELECT user_id FROM trades WHERE market_id IN ${IDS})`).bind(id),
+    // Their saved cost basis was worked out from these trades, so it is rebuilt next time they look.
+    db.prepare(`DELETE FROM portfolio_basis WHERE user_id IN (SELECT user_id FROM trades WHERE market_id IN ${IDS})`).bind(id),
+    ...["positions", "outcome_positions", "trades", "comments", "limit_orders", "reputation_votes", "reputation_reports", "settlement_reports"]
+      .map(table => db.prepare(`DELETE FROM ${table} WHERE market_id IN ${IDS}`).bind(id)),
+    db.prepare(`DELETE FROM cards WHERE id IN ${IDS}`).bind(id),
+    db.prepare("DELETE FROM markets WHERE id = ?1 OR parent_id = ?1").bind(id),
+  ]);
+  await record(ctx, "cancelled a market", `"${m.question}"`, `${reason} (${m.trades} trades, ${Math.round(m.refunded)} credits refunded)`);
+  return {ok: true, trades: m.trades, refunded: m.refunded};
+}
+
+// Fails the surrounding batch unless the market is still open at the version we read. (The ordinary
+// guard also checks the actor can see the market, which staff acting on a private group may not.)
+const staffGuard = (db: D1Database, id: number, version: number) => db.prepare(
+  "INSERT INTO guard (ok) SELECT NULL WHERE NOT EXISTS (SELECT 1 FROM markets WHERE id = ? AND version = ? AND status = 'open')").bind(id, version);
+
+// Admin: undo everything one person did in an open market. They get back what they put in, their
+// holding and trades are removed, and their effect on the price is taken out.
+async function undoTrades(ctx: Ctx, id: number, data: Body) {
+  adminOnly(ctx);
+  const db = ctx.db, uid = numberField(data, "user_id", "Person");
+  return withRetry(async () => {
+    const m = await db.prepare("SELECT question, status, version, q_yes, q_no, outcomes_json FROM markets WHERE id = ?").bind(id)
+      .first<Pick<MarketRow, "question" | "status" | "version" | "q_yes" | "q_no" | "outcomes_json">>();
+    if (!m) throw new ApiError(404, "No such market.");
+    if (m.status !== "open") throw new ApiError(400, "This market is resolved and paid out, so trades can't be undone.");
+    const [who, sides] = await db.batch<Record<string, unknown>>([
+      db.prepare(`SELECT u.name, COUNT(t.id) AS trades, COALESCE(SUM(t.credits), 0) AS refunded FROM users u
+        LEFT JOIN trades t ON t.user_id = u.id AND t.market_id = ?1 WHERE u.id = ?2`).bind(id, uid),
+      // The shares of each trade that went through the market maker. Older trades didn't record it.
+      db.prepare(`SELECT side, SUM(COALESCE(moved, shares - flat / ${1 - PRICE_FLOOR})) AS moved FROM trades
+        WHERE market_id = ? AND user_id = ? GROUP BY side`).bind(id, uid),
+    ]);
+    const t = who!.results[0] as {name: string; trades: number; refunded: number} | undefined;
+    if (!t) throw new ApiError(404, "No such person.");
+    if (!t.trades) throw new ApiError(400, `${t.name} has no trades in this market.`);
+    const moved = new Map(sides!.results.map(r => [String(r.side), Number(r.moved)]));
+    const outcomes = options(m).map(o => ({...o, quantity: o.quantity - (moved.get(o.id) ?? 0)}));
+    await db.batch([
+      staffGuard(db, id, m.version),
+      m.outcomes_json
+        ? db.prepare("UPDATE markets SET outcomes_json = ?, version = version + 1 WHERE id = ?").bind(JSON.stringify(outcomes), id)
+        : db.prepare("UPDATE markets SET q_yes = ?, q_no = ?, version = version + 1 WHERE id = ?").bind(outcomes[0]!.quantity, outcomes[1]!.quantity, id),
+      db.prepare("UPDATE users SET balance = balance + (SELECT COALESCE(SUM(credits), 0) FROM trades WHERE market_id = ?1 AND user_id = ?2) WHERE id = ?2").bind(id, uid),
+      db.prepare("DELETE FROM positions WHERE market_id = ? AND user_id = ?").bind(id, uid),
+      db.prepare("DELETE FROM outcome_positions WHERE market_id = ? AND user_id = ?").bind(id, uid),
+      db.prepare("DELETE FROM trades WHERE market_id = ? AND user_id = ?").bind(id, uid),
+      db.prepare("DELETE FROM portfolio_basis WHERE user_id = ?").bind(uid), // rebuilt from their remaining trades
+      db.prepare("DELETE FROM cards WHERE id = ?").bind(id),
+    ]);
+    await record(ctx, "undid trades", `${t.name} in "${m.question}"`, `${t.trades} trades, ${Math.round(t.refunded)} credits returned`);
+    return {ok: true, trades: t.trades, refunded: t.refunded};
+  });
+}
+
+// Staff: remove a message from the general chat room.
+async function deleteChatMessage(ctx: Ctx, id: number) {
+  staff(ctx);
+  const gone = await ctx.db.prepare("DELETE FROM chat_messages WHERE id = ? AND group_id IS NULL RETURNING message").bind(id).first<string>("message");
+  if (gone == null) throw new ApiError(404, "No such message.");
+  await record(ctx, "deleted a chat message", `message ${id}`, gone.slice(0, 200));
+  return {ok: true};
+}
+
 
 // ---- groups -------------------------------------------------------------------
 
@@ -1344,6 +1551,13 @@ const ROUTES: Route[] = [ // method, path pattern, handler, who
   ["GET", /^\/api\/portfolio$/, portfolio, ACCOUNT],
   ["GET", /^\/api\/leaderboard$/, leaderboard, PUBLIC],
   ["GET", /^\/api\/admin\/users$/, adminUsers, ACCOUNT],
+  ["GET", /^\/api\/admin\/overview$/, adminOverview, ACCOUNT],
+  ["POST", /^\/api\/admin\/users\/(\d+)\/role$/, setRole, ACCOUNT],
+  ["POST", /^\/api\/admin\/users\/(\d+)\/suspend$/, setSuspended, ACCOUNT],
+  ["POST", /^\/api\/admin\/markets\/(\d+)\/edit$/, editMarket, ACCOUNT],
+  ["POST", /^\/api\/admin\/markets\/(\d+)\/cancel$/, cancelMarket, ACCOUNT],
+  ["POST", /^\/api\/admin\/markets\/(\d+)\/undo-trades$/, undoTrades, ACCOUNT],
+  ["POST", /^\/api\/admin\/chat\/(\d+)\/delete$/, deleteChatMessage, ACCOUNT],
   ["GET", /^\/api\/admin\/settlement-reports$/, settlementReports, ACCOUNT],
   ["POST", /^\/api\/admin\/settlement-reports\/(\d+)\/review$/, reviewSettlementReport, ACCOUNT],
   ["GET", /^\/api\/admin\/reputation-reports$/, reputationReports, ACCOUNT],
@@ -1410,7 +1624,9 @@ async function handle(request: Request, env: Env, exec: ExecutionContext): Promi
     }
     if (route[3] !== PUBLIC && !ctx.email) throw new ApiError(401, `Sign in with your @${ctx.domain} email first.`);
     if (ctx.email) ctx.user = await ctx.db.prepare("SELECT * FROM users WHERE email = ?").bind(ctx.email).first<UserRow>();
-    if (ctx.user) ctx.user.is_admin = Number(isAdmin(env, ctx.user));
+    if (ctx.user && isAdmin(env, ctx.user)) { ctx.user.is_admin = 1; ctx.user.role = "admin"; }
+    else if (ctx.user) { ctx.user.is_admin = 0; if (ctx.user.role === "admin") ctx.user.role = "user"; }
+    if (ctx.user?.suspended && request.method === "POST") throw new ApiError(403, "Your account is suspended, so you can look but not trade, post or create.");
     if (route[3] === ACCOUNT && !ctx.user) throw new ApiError(403, "Pick a display name first.");
 
     const args = match.slice(1).map(a => /^\d+$/.test(a) ? Number(a) : a); // ids are numbers, invite codes are letters

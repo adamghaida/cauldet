@@ -3,7 +3,8 @@
 // ---- what the API sends back (see src/worker.ts) ----
 import {buyFill, MAX_OUTCOMES, sellFill, tradeLimits, type Outcome} from "../shared/lmsr";
 type ListedOutcome = Outcome & {price: number};
-interface User { id: number; name: string; email: string; balance: number; is_admin: boolean; notify: boolean; anonymous_mode: boolean; }
+type Role = "user" | "moderator" | "admin";
+interface User { id: number; name: string; email: string; balance: number; is_admin: boolean; notify: boolean; anonymous_mode: boolean; role: Role; suspended: boolean; }
 interface GroupRef { id: number; name: string; is_private: boolean; }
 interface Market {
   linked_answers: boolean; parent_id: number | null;
@@ -26,7 +27,8 @@ interface Group {
   mode: GroupMode; is_member: boolean; is_owner?: boolean; invite_code?: string;
 }
 interface Person {
-  id: number; name: string; email: string; is_admin: boolean; notify: boolean; created: number;
+  id: number; name: string; email: string | null; is_admin: boolean; notify: boolean; created: number;
+  role: Role; suspended: boolean; is_founder: boolean; is_me: boolean; is_configured: boolean;
   trades: number; last_trade: number | null; groups: number; balance: number; net_worth: number; limit_buys: number;
 }
 interface Profile { id: number; name: string; bio: string; class_year: number | null; major: string; has_avatar: boolean; }
@@ -168,7 +170,7 @@ function renderBar(): void {
     h("a", {href: "/", class: "logo"}, "cauldet"),
     h("nav", null, link("/", "Markets"), link("/groups", "Groups"), link("/people", "People"), link("/leaderboard", "Leaderboard"),
       user && link("/portfolio", "Portfolio"), link("/faq", "FAQ"),
-      user && user.is_admin && link("/admin", "Admin")),
+      user && user.role !== "user" && link("/admin", "Admin")),
     user
       ? h("div", {class: "who signed-in"}, h("span", {class: "bal"}, cr(user.balance) + " cr"),
           accountWidget(user), themeControl)
@@ -1130,15 +1132,37 @@ async function settingsView(): Promise<HTMLElement> {
       "New trades default to anonymous. Your profile, follows, activity in People, and leaderboard entry are hidden. Each trade can override its attribution on the market page. Cauldet retains ownership for accounting and authorized administration."));
 }
 
-// ---- admin ----
+// ---- admin dashboard: for moderators and admins ----
+// A moderator keeps the place tidy; an admin can also do whatever moves credits or power.
+interface AdminMarket {
+  id: number; question: string; description: string; status: string; outcome: string | null; closes_at: number; multi: number;
+  several: number; parent_id: number | null; answer: string | null; creator: string; group_name: string | null; trades: number; volume: number;
+}
+interface AdminData {
+  my_role: Role;
+  counts: {users: number; suspended: number; open_markets: number; resolved_markets: number; trades: number; comments: number; credits: number};
+  markets: AdminMarket[];
+  traders: {market_id: number; user_id: number; name: string; trades: number; spent: number}[];
+  comments: {id: number; market_id: number; question: string; user_id: number; name: string; body: string; ts: number}[];
+  chat: {id: number; user_id: number; name: string; body: string; ts: number}[];
+  log: {id: number; actor: string; action: string; target: string; detail: string; ts: number}[];
+}
+let adminTab = "People";
+
 async function adminView(): Promise<HTMLElement> {
-  if (!user || !user.is_admin) { location.replace("/"); return h("div"); }
-  const [{users, mail_ready, limit_buy_warn}, {reports}, {reports: disputes}] = await Promise.all([
+  if (!user || user.role === "user") { location.replace("/"); return h("div"); }
+  const isAdminRole = user.role === "admin";
+  // The report queues are an admin's to review; a moderator doesn't load them.
+  type Vote = {id: number; question: string; name: string; reason: string; created: number; negative_votes: number};
+  type Dispute = {id: number; market_id: number; question: string; name: string; reason: string; created: number; outcome: string; criteria: string};
+  const [d, {users, mail_ready, limit_buy_warn}, {reports}, {reports: disputes}] = await Promise.all([
+    api<AdminData>("/admin/overview"),
     api<{users: Person[]; mail_ready: boolean; limit_buy_warn: number}>("/admin/users"),
-    api<{reports: {id: number; question: string; name: string; reason: string; created: number; negative_votes: number}[]}>("/admin/reputation-reports"),
-    api<{reports: {id: number; market_id: number; question: string; name: string; reason: string; created: number;
-      outcome: string; criteria: string}[]}>("/admin/settlement-reports"),
+    isAdminRole ? api<{reports: Vote[]}>("/admin/reputation-reports") : Promise.resolve<{reports: Vote[]}>({reports: []}),
+    isAdminRole ? api<{reports: Dispute[]}>("/admin/settlement-reports") : Promise.resolve<{reports: Dispute[]}>({reports: []}),
   ]);
+  // Runs an action, then redraws the dashboard with what changed.
+  const act = async (path: string, body: unknown) => { try { await api(path, body); void render(); } catch (e) { alert(messageOf(e)); } };
   const disputeStatus = h("p", {class: "hint", role: "status"});
   const emptyDisputes = h("p", {class: "meta", hidden: !!disputes.length}, "No settlement reports awaiting review.");
   const disputeList = h("div", {class: "stack"}, disputes.map(dispute => {
@@ -1183,32 +1207,140 @@ async function adminView(): Promise<HTMLElement> {
     catch (e) { mailNote.textContent = messageOf(e); }
     test.disabled = false;
   }}, "Send me a test email");
-  const emails = users.map(u => u.email).join(", ");
+  const emails = users.map(u => u.email).filter(Boolean).join(", ");
   const copy: HTMLButtonElement = h("button", {onclick: async () => {
     try { await navigator.clipboard.writeText(emails); copy.textContent = "Copied"; } catch (e) { copy.textContent = "Couldn't copy"; }
   }}, "Copy all emails");
-  return h("div", null,
-    h("div", {class: "head"},
-      h("div", null, h("h1", null, "Account administration"),
-        h("p", {class: "sub", style: "margin:0"}, users.length + " account" + (users.length === 1 ? "" : "s") + ". Only you can see this page.")),
-      copy),
-    h("section", {class: "card"}, h("h2", null, "Settlement reports"), disputeList, emptyDisputes, disputeStatus),
-    h("section", {class: "card"}, h("h2", null, "Reputation reports"), reportList, reportStatus),
-    h("div", {style: "display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:16px 0 20px"}, test, mailNote),
+
+  // ---- people: roles and suspension ----
+  const roleCell = (x: Person): Kid => {
+    const fixed = x.is_founder ? " (founder)" : x.is_me ? " (you)" : x.is_configured ? " (by setting)" : "";
+    if (!isAdminRole || fixed) return x.role + fixed;
+    const pick: HTMLSelectElement = h("select", {style: "width:auto;min-height:0;padding:4px 8px", "aria-label": "Role for " + x.name, onchange: () => {
+      const label = pick.value === "user" ? "an ordinary account" : pick.value === "admin" ? "an admin" : "a moderator";
+      if (confirm("Make " + x.name + " " + label + "?")) void act(`/admin/users/${x.id}/role`, {role: pick.value}); else pick.value = x.role;
+    }}, (["user", "moderator", "admin"] as Role[]).map(r => h("option", {value: r, selected: r === x.role}, r)));
+    return pick;
+  };
+  const suspendCell = (x: Person): Kid => {
+    if (x.is_me || x.is_founder || (!isAdminRole && x.role !== "user")) return x.suspended ? "suspended" : "";
+    return h("button", {class: "link", type: "button", onclick: () => {
+      if (x.suspended) { void act(`/admin/users/${x.id}/suspend`, {suspended: false}); return; }
+      const reason = prompt("Suspend " + x.name + "? They can still look, but not trade, post or create.\nReason (for the log):");
+      if (reason !== null) void act(`/admin/users/${x.id}/suspend`, {suspended: true, reason});
+    }}, x.suspended ? "Lift suspension" : "Suspend");
+  };
+  const peoplePanel = () => [
+    isAdminRole && h("div", {style: "display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:0 0 20px"}, copy, test, mailNote),
     h("div", {class: "card", style: "overflow-x:auto"}, h("table", null,
-      h("tr", null, h("th", null, "Name"), h("th", null, "Email"), h("th", null, "Emails"), h("th", null, "Joined"), h("th", null, "Last trade"),
-        h("th", {class: "num"}, "Trades"), h("th", {class: "num"}, "Groups"),
+      h("tr", null, h("th", null, "Name"), isAdminRole && h("th", null, "Email"), h("th", null, "Role"), h("th", null, ""), h("th", null, "Joined"),
+        h("th", null, "Last trade"), h("th", {class: "num"}, "Trades"),
         h("th", {class: "num", title: "Credits spent this week on buys at the 99% price limit"}, "Limit buys, 7d"), h("th", {class: "num"}, "Cash"), h("th", {class: "num"}, "Net worth")),
-      users.map(u => h("tr", null,
-        h("td", {style: "font-weight:600;white-space:nowrap"}, u.name + (u.is_admin ? " (admin)" : "")),
-        h("td", null, h("a", {href: "mailto:" + u.email, style: "text-decoration:underline;text-underline-offset:3px"}, u.email)),
-        h("td", null, u.notify ? "on" : "off"),
+      users.map(u => h("tr", {style: u.suspended ? "color:var(--muted)" : ""},
+        h("td", {style: "font-weight:600;white-space:nowrap"}, personLink(u)),
+        isAdminRole && h("td", null, u.email && h("a", {href: "mailto:" + u.email, style: "text-decoration:underline;text-underline-offset:3px"}, u.email)),
+        h("td", {style: "white-space:nowrap"}, roleCell(u)), h("td", {style: "white-space:nowrap"}, suspendCell(u)),
         h("td", {style: "white-space:nowrap"}, when(u.created)),
         h("td", {style: "white-space:nowrap"}, u.last_trade ? when(u.last_trade) : "never"),
-        h("td", {class: "num"}, u.trades), h("td", {class: "num"}, u.groups),
+        h("td", {class: "num"}, u.trades),
         h("td", {class: "num" + (u.limit_buys > limit_buy_warn ? " down" : ""), style: u.limit_buys > limit_buy_warn ? "font-weight:600" : ""},
           u.limit_buys > .5 ? cr(u.limit_buys) + " cr" : "0"),
-        h("td", {class: "num"}, cr(u.balance) + " cr"), h("td", {class: "num"}, cr(u.net_worth) + " cr"))))));
+        h("td", {class: "num"}, cr(u.balance) + " cr"), h("td", {class: "num"}, cr(u.net_worth) + " cr")))))];
+
+  // ---- markets: fix wording, cancel, undo one person's trades ----
+  let editing: number | null = null;
+  const marketsBox = h("div");
+  const editor = (m: AdminMarket): HTMLElement => {
+    const q = h("input", {type: "text", value: m.parent_id == null ? m.question : m.answer ?? ""});
+    const desc = h("textarea", {rows: "3", maxlength: "2000"}); desc.value = m.description;
+    const closes = h("input", {type: "datetime-local", value: new Date(m.closes_at * 1000 - new Date().getTimezoneOffset() * 6e4).toISOString().slice(0, 16)});
+    const traders = d.traders.filter(t => t.market_id === m.id);
+    return h("div", {style: "padding:16px 0"},
+      field(m.parent_id == null ? "Question" : "Name", q), field("Resolution criteria", desc),
+      m.parent_id == null && field("Trading closes", closes),
+      h("div", {style: "display:flex;gap:12px;margin-top:12px"},
+        h("button", {class: "primary", type: "button", onclick: () => void act(`/admin/markets/${m.id}/edit`, m.parent_id == null
+          ? {question: q.value, description: desc.value, closes_at: new Date(closes.value).getTime() / 1000}
+          : {answer: q.value, description: desc.value})}, "Save"),
+        h("button", {type: "button", onclick: () => { editing = null; drawMarkets(); }}, "Close")),
+      isAdminRole && m.status === "open" && traders.length > 0 && [h("h2", {style: "margin:20px 0 4px"}, "Undo one person's trades"),
+        h("p", {class: "hint", style: "margin:0 0 6px"}, "Returns what they put in, removes their holding, and takes their effect out of the price."),
+        traders.map(t => h("div", {style: "display:flex;justify-content:space-between;align-items:center;gap:12px;padding:6px 0"},
+          h("span", null, personLink({id: t.user_id, name: t.name}), ", " + t.trades + " trade" + (t.trades === 1 ? "" : "s") + ", " + cr(t.spent) + " cr in"),
+          h("button", {class: "link", type: "button", onclick: () => {
+            if (confirm("Undo all of " + t.name + "'s trades in this market and return " + cr(t.spent) + " credits? This can't be reversed."))
+              void act(`/admin/markets/${m.id}/undo-trades`, {user_id: t.user_id});
+          }}, "Undo")))]);
+  };
+  function drawMarkets(): void {
+    marketsBox.replaceChildren(...flatten([h("div", {class: "card", style: "overflow-x:auto"}, h("table", null,
+      h("tr", null, h("th", null, "Market"), h("th", null, "By"), h("th", null, "Status"), h("th", {class: "num"}, "Trades"), h("th", {class: "num"}, "Volume"), h("th", null, "")),
+      d.markets.map(m => {
+        const canCancel = m.status === "open" && (isAdminRole || m.trades === 0);
+        return [h("tr", null,
+          h("td", {style: m.parent_id != null ? "padding-left:24px" : "font-weight:600"},
+            h("a", {class: "profile-link", href: "/m/" + m.id}, m.parent_id != null ? "↳ " + m.answer : m.question),
+            m.group_name && h("span", {class: "meta"}, ", " + m.group_name), !!m.several && h("span", {class: "meta"}, ", several outcomes")),
+          h("td", {style: "white-space:nowrap"}, m.creator),
+          h("td", {style: "white-space:nowrap"}, m.multi ? "" : m.status === "open" ? (m.closes_at * 1000 <= Date.now() ? "closed" : "open") : m.status + " " + (m.outcome ?? "").toUpperCase()),
+          h("td", {class: "num"}, m.multi ? "" : m.trades), h("td", {class: "num"}, m.multi ? "" : cr(m.volume) + " cr"),
+          h("td", {style: "white-space:nowrap;text-align:right"},
+            h("button", {class: "link", type: "button", onclick: () => { editing = editing === m.id ? null : m.id; drawMarkets(); }}, "Edit"),
+            canCancel && [" ", h("button", {class: "link", type: "button", onclick: () => {
+              const reason = prompt((m.trades ? "Cancel this market and refund all " + m.trades + " trades?" : "Remove this market?") +
+                " It is deleted along with anything under it, and can't be brought back.\nReason (for the log):");
+              if (reason !== null) void act(`/admin/markets/${m.id}/cancel`, {reason});
+            }}, m.trades ? "Cancel and refund" : "Remove")])),
+          editing === m.id && h("tr", null, h("td", {colspan: "6"}, editor(m)))];
+      })))]));
+  }
+  drawMarkets();
+
+  // ---- comments, the general chat room, and the log ----
+  const post = (who: ProfileLink, where: Kid, body: string, ts: number, remove: () => void): HTMLElement => h("article", null,
+    h("p", {class: "meta", style: "display:flex;justify-content:space-between;gap:12px;margin:0"},
+      h("span", null, personLink(who), where), h("span", null, when(ts) + " ", h("button", {class: "link", type: "button", onclick: remove}, "Delete"))),
+    h("p", {class: "desc", style: "margin:4px 0 0"}, body));
+  const commentsPanel = () => [
+    h("section", {class: "card"}, h("h2", null, "Comments on markets"), h("div", {class: "stack"}, d.comments.length
+      ? d.comments.map(c => post({id: c.user_id, name: c.name}, [" on ", h("a", {class: "profile-link", href: "/m/" + c.market_id}, c.question)], c.body, c.ts,
+          () => { if (confirm("Delete this comment?")) void act(`/comments/${c.id}/delete`, {}); }))
+      : h("p", {class: "meta"}, "No comments yet."))),
+    h("section", {class: "card"}, h("h2", null, "General chat"), h("div", {class: "stack"}, d.chat.length
+      ? d.chat.map(c => post({id: c.user_id, name: c.name}, null, c.body, c.ts,
+          () => { if (confirm("Delete this message?")) void act(`/admin/chat/${c.id}/delete`, {}); }))
+      : h("p", {class: "meta"}, "No messages yet.")))];
+  const reportsPanel = () => [
+    h("section", {class: "card"}, h("h2", null, "Settlement reports"), disputeList, emptyDisputes, disputeStatus),
+    h("section", {class: "card"}, h("h2", null, "Reputation reports"), reportList, reportStatus)];
+  const logPanel = () => h("div", {class: "card", style: "overflow-x:auto"}, d.log.length ? h("table", null,
+    h("tr", null, h("th", null, "When"), h("th", null, "Who"), h("th", null, "Did"), h("th", null, "Detail")),
+    d.log.map(l => h("tr", null, h("td", {style: "white-space:nowrap"}, when(l.ts)), h("td", {style: "white-space:nowrap;font-weight:600"}, l.actor),
+      h("td", null, l.action + " " + l.target), h("td", {class: "meta"}, l.detail))))
+    : h("p", {class: "meta"}, "Nothing yet. Every action taken here is recorded."));
+
+  const panels: Record<string, () => Kid> = {People: peoplePanel, Markets: () => marketsBox, Comments: commentsPanel,
+    ...(isAdminRole ? {Reports: reportsPanel} : {}), Log: logPanel};
+  if (!(adminTab in panels)) adminTab = "People";
+  const body = h("div");
+  const tabs = h("div", {class: "tabs", role: "group", "aria-label": "Admin sections", style: "margin-bottom:var(--space-4)"},
+    Object.keys(panels).map(name => h("button", {type: "button", "aria-pressed": String(name === adminTab), onclick: () => show(name)},
+      name + (name === "Reports" && reports.length + disputes.length ? " (" + (reports.length + disputes.length) + ")" : ""))));
+  function show(name: string): void {
+    adminTab = name;
+    [...tabs.children].forEach((b, n) => b.setAttribute("aria-pressed", String(Object.keys(panels)[n] === name)));
+    body.replaceChildren(...flatten([panels[name]!()]));
+  }
+  show(adminTab);
+  const c = d.counts;
+  const stat = (label: string, value: string) => h("div", {class: "card"}, h("div", {class: "meta"}, label), h("div", {class: "pct"}, value));
+  return h("div", null,
+    h("div", {class: "head"}, h("div", null, h("h1", null, "Admin"),
+      h("p", {class: "sub", style: "margin:0"}, isAdminRole ? "You're an admin: you can do everything here, including roles and anything that moves credits."
+        : "You're a moderator: you can delete comments and chat messages, fix market wording, remove markets nobody has traded, and suspend accounts."))),
+    h("div", {class: "stats"}, stat("People" + (c.suspended ? ", " + c.suspended + " suspended" : ""), String(c.users)),
+      stat("Open markets, " + c.resolved_markets + " settled", String(c.open_markets)), stat("Trades", String(c.trades))),
+    tabs, body);
 }
 
 // ---- groups ----

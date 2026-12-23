@@ -191,7 +191,8 @@ async function marketView(id: string): Promise<HTMLElement> {
     limit_buys: number; limit_buy_warn: number}>("/markets/" + id);
   document.title = m.question + " · Cauldet";
   const tradable = m.status === "open" && !isClosed(m);
-  const state: {action: "buy" | "sell"; side: Side} = {action: "buy", side: "yes"};
+  // The panel opens on the side they already hold, since that's the only side they can add to.
+  const state: {action: "buy" | "sell"; side: Side} = {action: "buy", side: position.no > 0.005 && position.yes <= 0.005 ? "no" : "yes"};
   const panel = h("div", {class: "card"});
 
   function drawPanel(): void {
@@ -209,6 +210,9 @@ async function marketView(id: string): Promise<HTMLElement> {
     }
     const me = user;
     const held = position[state.side];
+    // One position per market: someone holding the other side has to sell it before buying this one.
+    const opposite: Side = state.side === "yes" ? "no" : "yes";
+    const blocked = state.action === "buy" && position[opposite] > 0.005;
     const input = h("input", {type: "number", min: "0", step: "any", inputmode: "decimal",
       placeholder: state.action === "buy" ? "Credits to spend" : "Shares to sell"});
     const preview = h("div", {class: "preview"}), err = h("div", {class: "err"});
@@ -245,6 +249,7 @@ async function marketView(id: string): Promise<HTMLElement> {
       }
     };
     input.addEventListener("input", update);
+    input.disabled = go.disabled = blocked;
     const set = (patch: Partial<typeof state>) => { Object.assign(state, patch); drawPanel(); };
     const submit = async () => {
       if (go.disabled) return;
@@ -266,7 +271,10 @@ async function marketView(id: string): Promise<HTMLElement> {
         h("button", {class: "yes" + (state.side === "yes" ? " on" : ""), onclick: () => set({side: "yes"})}, "YES " + Math.round(m.p_yes * 100) + "%"),
         h("button", {class: "no" + (state.side === "no" ? " on" : ""), onclick: () => set({side: "no"})}, "NO " + Math.round((1 - m.p_yes) * 100) + "%")),
       input,
-      h("div", {class: "hint"}, state.action === "buy"
+      h("div", {class: "hint"}, blocked
+        ? ["You hold " + sh(position[opposite]) + " " + opposite.toUpperCase() + " shares. It's one position per market, so sell them before buying " +
+            state.side.toUpperCase() + ". ", h("button", {class: "link", onclick: () => set({action: "sell", side: opposite})}, "Sell " + opposite.toUpperCase())]
+        : state.action === "buy"
         ? ["Balance: " + cr(me.balance) + " cr. ", me.balance >= 1 && h("button", {class: "link",
             onclick: () => { input.value = String(Math.floor(me.balance * 100) / 100); update(); }}, "Max")]
         : ["You hold " + sh(held) + " " + state.side.toUpperCase() + " shares. ",

@@ -364,6 +364,11 @@ async function trade(ctx: Ctx, id: number, data: Body) {
     ]);
     const balance = userRow?.results[0]?.balance ?? 0;
     const held = pos?.results[0]?.[side] ?? 0;
+    // One position per market: holding YES and NO at once is a hedge, not a call. Sell one side to take the other.
+    const other: Side = side === "yes" ? "no" : "yes";
+    if (action === "buy" && (pos?.results[0]?.[other] ?? 0) > 0.005) {
+      throw new ApiError(400, `You hold ${other.toUpperCase()} in this market. Sell it before buying ${side.toUpperCase()}: one position per market.`);
+    }
     let [qSide, qOther] = side === "yes" ? [m.q_yes, m.q_no] : [m.q_no, m.q_yes];
 
     // Markets are thin, so one person could otherwise slam a price to 0% or 100% with a single buy.

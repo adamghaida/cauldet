@@ -89,12 +89,15 @@ async function run(): Promise<void> {
   r = await call("ada", "/admin/users");
   check("admin sees who is buying at the limit", near(r.data.users.find((u: {name: string}) => u.name === "Bob").limit_buys, 1000 - curve, 1e-6)
     && near(r.data.users.find((u: {name: string}) => u.name === "Cy").limit_buys, 10) && r.data.users.find((u: {name: string}) => u.name === "Ada").limit_buys === 0, r);
-  r = await call("cy", "/markets/1/trade", {side: "no", action: "buy", amount: 100}); check("the other side moves the price back", r.status === 200 && r.data.p_yes < 0.99, r);
-  const cyNo = r.data.shares;
-  r = await call("ada", "/markets/1/trade", {side: "yes", action: "buy", amount: 600}); check("price returns to the limit", near(r.data.p_yes, 0.99, 1e-9), r);
-  r = await call("cy", "/markets/1/trade", {side: "no", action: "sell", amount: 10});
+  r = await call("cy", "/markets/1/trade", {side: "no", action: "buy", amount: 100});
+  check("can't buy NO while holding YES: one position per market", r.status === 400 && r.data.error.includes("one position per market"), r);
+  r = await call("ada", "/markets/1/trade", {side: "no", action: "buy", amount: 100}); check("the other side moves the price back", r.status === 200 && r.data.p_yes < 0.99, r);
+  const adaNo = r.data.shares;
+  r = await call("ada", "/markets/1/trade", {side: "yes", action: "buy", amount: 10}); check("can't buy YES while holding NO", r.status === 400, r);
+  r = await call("cy", "/markets/1/trade", {side: "yes", action: "buy", amount: 600}); check("adding to the side you hold is fine, and the price returns to the limit", near(r.data.p_yes, 0.99, 1e-9), r);
+  r = await call("ada", "/markets/1/trade", {side: "no", action: "sell", amount: 10});
   check("selling at the 1% end pays 0.01 a share without moving the price", r.status === 200 && near(r.data.credits, -0.1) && near(r.data.p_yes, 0.99, 1e-9) && r.data.unsold === 0, r);
-  r = await call("cy", "/markets/1/trade", {side: "no", action: "sell", amount: cyNo}); check("still can't sell more than held", r.status === 400, r);
+  r = await call("ada", "/markets/1/trade", {side: "no", action: "sell", amount: adaNo}); check("still can't sell more than held", r.status === 400, r);
 
   // --- concurrent buys can't overspend
   const results = await Promise.all(Array.from({length: 8}, () => call("ada", "/markets/1/trade", {side: "no", action: "buy", amount: 300})));
@@ -134,7 +137,7 @@ async function run(): Promise<void> {
   const cid = r.data.id;
   r = await call(null, "/markets/1");
   check("visitor reads comments, with what the author holds", r.data.comments.length === 1 && r.data.comments[0].body === "The forecast says rain."
-    && r.data.comments[0].holds === "no" && r.data.comments[0].can_delete === false && !JSON.stringify(r.data.comments).includes("@"), r.data.comments);
+    && r.data.comments[0].holds === "yes" && r.data.comments[0].can_delete === false && !JSON.stringify(r.data.comments).includes("@"), r.data.comments);
   r = await call("bob", `/comments/${cid}/delete`, {}); check("others can't delete a comment", r.status === 403, r);
   r = await call("cy", "/markets/1"); check("author may delete", r.data.comments[0].can_delete === true, r.data.comments);
   r = await call("ada", `/comments/${cid}/delete`, {}); check("admin deletes a comment", r.status === 200, r);

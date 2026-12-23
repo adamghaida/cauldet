@@ -115,10 +115,10 @@ async function run(): Promise<void> {
   r = await call(null, "/markets/1");
   check("explicit anonymous sell is redacted", r.data.trades[0].name === null && r.data.trades[1].name === "Ada", r);
 
-  // --- the 1%-99% limit: an oversized buy fills to the line, the rest stays with the buyer
+  // --- the 1%-99% limit: an oversized buy moves the price to the line and fills the rest at the flat price
   r = await call("bob", "/markets/1/trade", {side: "yes", action: "buy", amount: 1000});
-  check("all-in buy stops at 99%", r.status === 200 && near(r.data.p_yes, 0.99, 1e-9) && r.data.unspent > 500 && near(r.data.credits + r.data.unspent, 1000, 1e-6), r);
-  r = await call("bob", "/markets/1/trade", {side: "yes", action: "buy", amount: 10}); check("no buying past 99%", r.status === 400, r);
+  check("all-in buy stops the price at 99% and spends it all", r.status === 200 && near(r.data.p_yes, 0.99, 1e-9) && r.data.unspent === 0 && near(r.data.credits, 1000, 1e-6), r);
+  r = await call("bob", "/markets/1/trade", {side: "yes", action: "buy", amount: 10}); check("with nothing left to spend", r.status === 400, r);
   r = await call("cy", "/markets/1/trade", {side: "no", action: "buy", amount: 100}); check("the other side can still buy", r.status === 200 && r.data.p_yes < 0.99, r);
 
   // --- concurrent buys can't overspend
@@ -486,6 +486,31 @@ async function run(): Promise<void> {
     && (await call("cy", `/comments/${comment.data.id}/delete`, {})).status === 200);
   const faq = await fetch(BASE + "/faq");
   check("plain FAQ address serves the app shell", faq.ok && (await faq.text()).includes('id="faq-page"'));
+
+  // --- the price limit: a trade moves the price only as far as 1% or 99%; the rest fills at the limit's flat price
+  const dee = "dee"; await call(dee, "/join", {name: "Dee"}); await call("eve", "/join", {name: "Eve"}); await call("fay", "/join", {name: "Fay"});
+  r = await call("bob", "/markets", {question: "Limit check?", description: "", closes_at: closes}); const lim = r.data.id;
+  const curve = 100 * Math.log(50); // credits that take a fresh market from 50% to 99%
+  r = await call(dee, `/markets/${lim}/trade`, {side: "yes", action: "buy", amount: 1000});
+  check("an all-in buy spends everything and stops the price at 99%", r.status === 200 && near(r.data.p_yes, .99, 1e-9) && near(r.data.credits, 1000)
+    && r.data.unspent === 0 && near(r.data.shares, 100 * Math.log(99) + (1000 - curve) / .99, 1e-6), r);
+  check("heavy buying at the limit is warned", typeof r.data.warning === "string" && r.data.warning.includes("99% limit"), r);
+  r = await call("eve", `/markets/${lim}/trade`, {side: "yes", action: "buy", amount: 10});
+  check("buying at 99% fills at 0.99 a share without moving the price", r.status === 200 && near(r.data.shares, 10 / .99) && near(r.data.p_yes, .99, 1e-9) && r.data.warning === null, r);
+  r = await call("ada", "/admin/users");
+  check("admin sees who is buying at the limit", near(r.data.users.find((u: {name: string}) => u.name === "Dee").limit_buys, 1000 - curve, 1e-6)
+    && near(r.data.users.find((u: {name: string}) => u.name === "Eve").limit_buys, 10) && r.data.limit_buy_warn === 300, r.data.users);
+  r = await call("fay", `/markets/${lim}/trade`, {side: "no", action: "buy", amount: 100}); check("the other side moves the price back", r.status === 200 && r.data.p_yes < .99, r);
+  r = await call("eve", `/markets/${lim}/trade`, {side: "yes", action: "buy", amount: 600}); check("and it returns to the limit", near(r.data.p_yes, .99, 1e-9), r);
+  r = await call("fay", `/markets/${lim}/trade`, {side: "no", action: "sell", amount: 10});
+  check("selling at the 1% end pays 0.01 a share without moving the price", r.status === 200 && near(r.data.credits, -.1) && near(r.data.p_yes, .99, 1e-9) && r.data.unsold === 0, r);
+  const eveYes = (await call("eve", `/markets/${lim}`)).data.position.yes, eveCash = (await call("eve", "/me")).data.user.balance;
+  r = await call("ada", `/markets/${lim}/resolve`, {outcome: "yes"}); check("resolves", r.status === 200, r);
+  r = await call("eve", "/me"); check("flat-price shares pay one credit each like any other", near(r.data.user.balance, eveCash + eveYes, 1e-6), r);
+  r = await call("bob", "/markets", {question: "Limit with outcomes?", description: "Pick one.", closes_at: closes, type: "multi", outcomes: ["A", "B", "C"]}); const lm = r.data.id;
+  await call("gus", "/join", {name: "Gus"});
+  r = await call("gus", `/markets/${lm}/trade`, {side: "o1", action: "buy", amount: 900});
+  check("with three or more outcomes a buy still stops at the limit", r.status === 200 && r.data.unspent > 100 && r.data.warning === null, r);
 
   // --- one position per yes/no market
   r = await call("bob", "/markets", {question: "Hedge check?", description: "", closes_at: closes}); const hedge = r.data.id;

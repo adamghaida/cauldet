@@ -1,7 +1,7 @@
 // The page's script: routing, views and the trade panel. Built into public/app.js (see `npm run build`).
 
 // ---- what the API sends back (see src/worker.ts) ----
-import {MAX_OUTCOMES, sharesForCredits, tradeCost, tradeLimits, type Outcome} from "../shared/lmsr";
+import {buyFill, MAX_OUTCOMES, sellFill, tradeLimits, type Outcome} from "../shared/lmsr";
 type ListedOutcome = Outcome & {price: number};
 interface User { id: number; name: string; email: string; balance: number; is_admin: boolean; notify: boolean; anonymous_mode: boolean; }
 interface GroupRef { id: number; name: string; is_private: boolean; }
@@ -27,7 +27,7 @@ interface Group {
 }
 interface Person {
   id: number; name: string; email: string; is_admin: boolean; notify: boolean; created: number;
-  trades: number; last_trade: number | null; groups: number; balance: number; net_worth: number;
+  trades: number; last_trade: number | null; groups: number; balance: number; net_worth: number; limit_buys: number;
 }
 interface Profile { id: number; name: string; bio: string; class_year: number | null; major: string; has_avatar: boolean; }
 type ProfileLink = Pick<Profile, "id" | "name">;
@@ -374,7 +374,10 @@ async function marketView(id: string): Promise<HTMLElement> {
     const me = user;
     const outcome = m.outcomes[state.index]!;
     const held = position[outcome.id] ?? 0;
-    const {buyCredits: fits, sellShares: room} = tradeLimits(m.b, values, state.index);
+    // At the price limit a trade still fills, at the limit's flat price, without moving the market.
+    // Only a buy in a market with three or more outcomes can have nothing left to fill (see tradeLimits).
+    const {buyCredits: fits, flatBuy} = tradeLimits(m.b, values, state.index);
+    const canBuy = flatBuy || fits >= .01;
     const input = h("input", {type: "number", min: "0", step: "any", inputmode: "decimal",
       placeholder: state.action === "buy" ? "Credits to spend" : "Shares to sell"});
     const preview = h("div", {class: "preview", role: "status"}), err = h("div", {class: "err", role: "status"});
@@ -382,8 +385,8 @@ async function marketView(id: string): Promise<HTMLElement> {
     const update = () => {
       const v = parseFloat(input.value);
       err.textContent = "";
-      go.disabled = submitting || !Number.isFinite(v) || (state.action === "buy" ? v < 1 || v > me.balance || fits < .01
-        : v < .01 || v > held + 1e-6 || room < .01);
+      go.disabled = submitting || !Number.isFinite(v) || (state.action === "buy" ? v < 1 || v > me.balance || !canBuy
+        : v < .01 || v > held + 1e-6);
       if (!Number.isFinite(v) || v <= 0) { preview.replaceChildren(); return; }
       if (state.action === "buy" && (v < 1 || v > me.balance)) {
         preview.textContent = v < 1 ? "Enter at least 1 credit." : "Amount exceeds your available balance.";
@@ -394,19 +397,20 @@ async function marketView(id: string): Promise<HTMLElement> {
         return;
       }
       if (state.action === "buy") {
-        if (fits < 0.01) { preview.replaceChildren(outcome.name + " is at the market price limit."); return; }
-        const spend = Math.min(v, fits), s = sharesForCredits(m.b, outcome.price, spend);
+        if (!canBuy) { preview.replaceChildren(outcome.name + " is at the market price limit."); return; }
+        const f = buyFill(m.b, values, state.index, v), onCurve = f.credits - f.flat;
         preview.replaceChildren(
-          ...(spend < v ? ["Only ", h("b", null, cr(spend) + " cr"), " fits before " + outcome.name + " reaches the price limit. "] : []),
-          "You get ", h("b", null, sh(s) + " shares"), " at an average of " + (spend / s).toFixed(2) +
-          " cr. Pays ", h("b", null, cr(s) + " cr"), " if " + outcome.name + ".");
+          ...(f.flat > .005 ? [outcome.name + " is at 99%, the limit" + (onCurve > .005 ? " after the first " + cr(onCurve) + " cr" : "") +
+            ", so the rest buys at 0.99 cr a share without moving the price. "]
+            : f.credits < v - .005 ? ["Only ", h("b", null, cr(f.credits) + " cr"), " fits before " + outcome.name + " reaches the price limit. "] : []),
+          "You get ", h("b", null, sh(f.shares) + " shares"), " at an average of " + (f.credits / f.shares).toFixed(2) +
+          " cr. Pays ", h("b", null, cr(f.shares) + " cr"), " if " + outcome.name + ".");
       } else {
-        if (room < .01) { preview.replaceChildren(outcome.name + " is at the market price limit."); return; }
-        const s = Math.min(v, held, room);
-        const got = -tradeCost(m.b, outcome.price, -s);
+        const f = sellFill(m.b, values, state.index, Math.min(v, held));
         preview.replaceChildren(
-          ...(s < Math.min(v, held) ? ["Only ", h("b", null, sh(s) + " shares"), " can be sold before the price limit. "] : []),
-          "You receive ", h("b", null, sh(got) + " cr"), " for " + sh(s) + " shares.");
+          ...(f.flat > .005 ? [outcome.name + " is at 1%, the limit, so " + (f.moved > .005 ? "the last " + sh(f.flat) + " shares sell" : "these sell") +
+            " at 0.01 cr each without moving the price. "] : []),
+          "You receive ", h("b", null, sh(f.credits) + " cr"), " for " + sh(f.shares) + " shares.");
       }
     };
     input.addEventListener("input", update);
@@ -414,8 +418,9 @@ async function marketView(id: string): Promise<HTMLElement> {
       if (submitting || go.disabled) return;
       submitting = go.disabled = true;
       try {
-        const fill = await api<{shares: number; credits: number; balance: number}>(`/markets/${id}/trade`,
+        const fill = await api<{shares: number; credits: number; balance: number; warning: string | null}>(`/markets/${id}/trade`,
           {side: outcome.id, action: state.action, amount: parseFloat(input.value), anonymous});
+        if (fill.warning) alert(fill.warning); // leaning on bets at the 99% limit
         if (user) user.balance = fill.balance;
         byId("feedback").textContent = `${fill.shares > 0 ? "Bought" : "Sold"} ${sh(Math.abs(fill.shares))} ${outcome.name} shares for ${sh(Math.abs(fill.credits))} cr.`;
         if (location.pathname === "/m/" + id) void render();
@@ -431,8 +436,8 @@ async function marketView(id: string): Promise<HTMLElement> {
     controls.replaceChildren(
       field(state.action === "buy" ? "Credits to spend" : "Shares to sell", input),
       h("div", {class: "hint"}, state.action === "buy"
-        ? ["Balance: " + cr(me.balance) + " cr. ", fits >= 1 && me.balance >= 1 && h("button", {class: "link",
-            onclick: () => { input.value = String(Math.floor(Math.min(me.balance, fits) * 100) / 100); update(); }}, "Max")]
+        ? ["Balance: " + cr(me.balance) + " cr. ", canBuy && me.balance >= 1 && h("button", {class: "link",
+            onclick: () => { input.value = String(Math.floor((flatBuy ? me.balance : Math.min(me.balance, fits)) * 100) / 100); update(); }}, "Max")]
         : [sh(held) + " " + outcome.name + " shares available. ",
            held > 0 && h("button", {class: "link", onclick: () => { input.value = String(held); update(); }}, "Sell all")]),
       preview, h("label", {class: "check"}, h("input", {type: "checkbox", checked: anonymous,
@@ -1129,8 +1134,8 @@ async function settingsView(): Promise<HTMLElement> {
 // ---- admin ----
 async function adminView(): Promise<HTMLElement> {
   if (!user || !user.is_admin) { location.replace("/"); return h("div"); }
-  const [{users, mail_ready}, {reports}, {reports: disputes}] = await Promise.all([
-    api<{users: Person[]; mail_ready: boolean}>("/admin/users"),
+  const [{users, mail_ready, limit_buy_warn}, {reports}, {reports: disputes}] = await Promise.all([
+    api<{users: Person[]; mail_ready: boolean; limit_buy_warn: number}>("/admin/users"),
     api<{reports: {id: number; question: string; name: string; reason: string; created: number; negative_votes: number}[]}>("/admin/reputation-reports"),
     api<{reports: {id: number; market_id: number; question: string; name: string; reason: string; created: number;
       outcome: string; criteria: string}[]}>("/admin/settlement-reports"),
@@ -1193,7 +1198,8 @@ async function adminView(): Promise<HTMLElement> {
     h("div", {style: "display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:16px 0 20px"}, test, mailNote),
     h("div", {class: "card", style: "overflow-x:auto"}, h("table", null,
       h("tr", null, h("th", null, "Name"), h("th", null, "Email"), h("th", null, "Emails"), h("th", null, "Joined"), h("th", null, "Last trade"),
-        h("th", {class: "num"}, "Trades"), h("th", {class: "num"}, "Groups"), h("th", {class: "num"}, "Cash"), h("th", {class: "num"}, "Net worth")),
+        h("th", {class: "num"}, "Trades"), h("th", {class: "num"}, "Groups"),
+        h("th", {class: "num", title: "Credits spent this week on buys at the 99% price limit"}, "Limit buys, 7d"), h("th", {class: "num"}, "Cash"), h("th", {class: "num"}, "Net worth")),
       users.map(u => h("tr", null,
         h("td", {style: "font-weight:600;white-space:nowrap"}, u.name + (u.is_admin ? " (admin)" : "")),
         h("td", null, h("a", {href: "mailto:" + u.email, style: "text-decoration:underline;text-underline-offset:3px"}, u.email)),
@@ -1201,6 +1207,8 @@ async function adminView(): Promise<HTMLElement> {
         h("td", {style: "white-space:nowrap"}, when(u.created)),
         h("td", {style: "white-space:nowrap"}, u.last_trade ? when(u.last_trade) : "never"),
         h("td", {class: "num"}, u.trades), h("td", {class: "num"}, u.groups),
+        h("td", {class: "num" + (u.limit_buys > limit_buy_warn ? " down" : ""), style: u.limit_buys > limit_buy_warn ? "font-weight:600" : ""},
+          u.limit_buys > .5 ? cr(u.limit_buys) + " cr" : "0"),
         h("td", {class: "num"}, cr(u.balance) + " cr"), h("td", {class: "num"}, cr(u.net_worth) + " cr"))))));
 }
 

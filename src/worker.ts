@@ -5,7 +5,15 @@
 
 import {applyExecutions, positionKey, type Basis, type Execution} from "./portfolio.ts";
 import {cardPng, type Card} from "./card.ts";
-import {binaryOutcomes, MAX_OUTCOMES, prices, sharesForCredits, tradeCost, tradeLimits, type Outcome} from "../shared/lmsr.ts";
+import {binaryOutcomes, buyFill, MAX_OUTCOMES, prices, sellFill, type Outcome} from "../shared/lmsr.ts";
+
+// Buying at the limit's flat price is nearly risk-free, so it is counted. Past this many credits of it
+// in a week the buyer is warned, and the admin's People page shows the figure.
+const LIMIT_BUY_WARN = 300, LIMIT_BUY_WINDOW = 7 * 86400;
+const LIMIT_BUYS = `COALESCE((SELECT SUM(flat) FROM trades t WHERE t.user_id = ? AND t.ts > ?), 0)`;
+const limitWarning = (total: number): string | null => total > LIMIT_BUY_WARN
+  ? `You've put ${Math.round(total).toLocaleString("en-US")} credits this week into bets at the 99% limit. They pay about 1% and move no price, so they're watched: Cauldet is for calling outcomes people disagree on.`
+  : null;
 
 const START_BALANCE = 1000;   // credits every new account gets
 const START_REPUTATION = 10;
@@ -489,8 +497,7 @@ async function trade(ctx: Ctx, id: number, data: Body) {
     const outcomes = options(m), index = outcomes.findIndex(o => o.id === side);
     const choice = outcomes[index];
     if (!choice) throw new ApiError(400, "Unknown outcome.");
-    const values = prices(m.b, outcomes), price = values[index]!;
-    const limits = tradeLimits(m.b, values, index);
+    const values = prices(m.b, outcomes);
     const [userRow, pos] = await db.batch<{balance: number} & MarketPosition>([
       db.prepare("SELECT balance FROM users WHERE id = ?").bind(uid), positionsFor(db, m, uid),
       ]);
@@ -502,22 +509,25 @@ async function trade(ctx: Ctx, id: number, data: Body) {
       throw new ApiError(400, `You hold ${opposite.outcome_id.toUpperCase()} in this market. Sell it before buying ${side.toUpperCase()}: one position per market.`);
     }
 
-    let shares: number, credits: number;
+    // shares and credits are what the trader gets and pays (negative when selling). `moved` is the part
+    // that goes through the market maker and so moves the price; the rest filled at the limit's flat price.
+    let shares: number, credits: number, moved: number, flat = 0;
     if (action === "buy") {
       if (amount < 1) throw new ApiError(400, "Minimum buy is 1 credit.");
       if (amount > balance + 1e-9) throw new ApiError(400, "You don't have that many credits.");
-      if (limits.buyCredits < .01) throw new ApiError(400, "This outcome is at the market's price limit.");
-      credits = Math.min(amount, balance, limits.buyCredits);
-      shares = sharesForCredits(m.b, price, credits);
+      const fill = buyFill(m.b, values, index, Math.min(amount, balance));
+      // Only a market with three or more outcomes can leave nothing to buy: see tradeLimits.
+      if (fill.credits < .01) throw new ApiError(400, "This outcome is at the market's price limit.");
+      ({shares, credits, moved, flat} = fill);
     } else {
       if (amount < .01) throw new ApiError(400, "Enter how many shares to sell (at least 0.01).");
       if (amount > held + 1e-6) throw new ApiError(400, `You only have available ${held.toFixed(2)} ${choice.name} shares.`);
-      if (limits.sellShares < .01) throw new ApiError(400, "This outcome is at the market's price limit.");
-      shares = -Math.min(amount, held, limits.sellShares);
-      credits = tradeCost(m.b, price, shares);
+      const fill = sellFill(m.b, values, index, Math.min(amount, held));
+      shares = -fill.shares; credits = -fill.credits; moved = -fill.moved;
     }
-    const after = await executeFill(db, m, uid, side, shares, credits, anonymous, outcomes, index);
-    return {shares, credits, p_yes: m.outcomes_json ? null : after[0]!, prices: after,
+    const after = await executeFill(db, m, uid, side, shares, credits, anonymous, outcomes, index, moved, flat);
+    const limitBuys = flat > 0 ? await db.prepare(`SELECT ${LIMIT_BUYS} AS n`).bind(uid, now() - LIMIT_BUY_WINDOW).first<number>("n") ?? 0 : 0;
+    return {warning: limitWarning(limitBuys), shares, credits, p_yes: m.outcomes_json ? null : after[0]!, prices: after,
       unspent: action === "buy" ? Math.max(0, amount - credits) : 0,
       unsold: action === "sell" ? Math.max(0, amount + shares) : 0};
   });
@@ -525,9 +535,9 @@ async function trade(ctx: Ctx, id: number, data: Body) {
 }
 
 async function executeFill(db: D1Database, m: MarketRow, uid: number, side: string, shares: number,
-                           credits: number, anonymous: boolean, outcomes: Outcome[], index: number) {
+                           credits: number, anonymous: boolean, outcomes: Outcome[], index: number, moved = shares, flat = 0) {
   const id = m.id;
-  outcomes[index]!.quantity += shares;
+  outcomes[index]!.quantity += moved; // only the part that went through the market maker moves the price
   const after = prices(m.b, outcomes);
   const marketWrite = m.outcomes_json
     ? db.prepare("UPDATE markets SET outcomes_json = ?, version = version + 1 WHERE id = ?").bind(JSON.stringify(outcomes), id)
@@ -535,14 +545,14 @@ async function executeFill(db: D1Database, m: MarketRow, uid: number, side: stri
       .bind(outcomes[0]!.quantity, outcomes[1]!.quantity, id);
   await db.batch([
     guard(db, id, m.version, uid, true),
-    ...executionWrites(db, m, uid, side, shares, credits, anonymous, after, now()),
+    ...executionWrites(db, m, uid, side, shares, credits, anonymous, after, now(), flat),
     marketWrite,
   ]);
   return after;
 }
 
 function executionWrites(db: D1Database, m: MarketRow, uid: number, side: string, shares: number, credits: number,
-                         anonymous: boolean, pricesAfter: number[], ts: number) {
+                         anonymous: boolean, pricesAfter: number[], ts: number, flat = 0) {
   const id = m.id;
   const positionWrites = m.outcomes_json ? [
     db.prepare(`INSERT INTO outcome_positions (user_id, market_id, outcome_id, shares)
@@ -557,10 +567,10 @@ function executionWrites(db: D1Database, m: MarketRow, uid: number, side: string
     ...(credits > 0 ? [creditGuard(db, uid, credits)] : []),
     db.prepare("UPDATE users SET balance = balance - ? WHERE id = ?").bind(credits, uid),
     ...positionWrites,
-    db.prepare(`INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts, anonymous, prices_after_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    db.prepare(`INSERT INTO trades (user_id, market_id, side, shares, credits, p_yes_after, ts, anonymous, prices_after_json, flat)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .bind(uid, id, side, shares, credits, m.outcomes_json ? 0 : pricesAfter[0]!, ts, Number(anonymous),
-        m.outcomes_json ? JSON.stringify(pricesAfter) : null),
+        m.outcomes_json ? JSON.stringify(pricesAfter) : null, flat),
   ];
 }
 
@@ -1120,15 +1130,16 @@ async function unsubscribe(request: Request, env: Env, url: URL): Promise<Respon
 // Admin only: every account with its email. Emails are shown to nobody else.
 async function adminUsers(ctx: Ctx) {
   if (!account(ctx).is_admin) throw new ApiError(403, "Only the admin can see this.");
-  type Row = Pick<UserRow, "id" | "name" | "email" | "is_admin" | "created" | "notify"> & {trades: number; last_trade: number | null; groups: number};
+  type Row = Pick<UserRow, "id" | "name" | "email" | "is_admin" | "created" | "notify"> & {trades: number; last_trade: number | null; groups: number; limit_buys: number};
   const [{results}, board] = [await ctx.db.prepare(
     `SELECT u.id, u.name, u.email, u.is_admin, u.created, u.notify,
             (SELECT COUNT(*) FROM trades t WHERE t.user_id = u.id) AS trades,
             (SELECT MAX(ts) FROM trades t WHERE t.user_id = u.id) AS last_trade,
-            (SELECT COUNT(*) FROM group_members gm WHERE gm.user_id = u.id) AS groups
-     FROM users u ORDER BY u.created`).all<Row>(), await ranking(ctx.db, true)];
+            (SELECT COUNT(*) FROM group_members gm WHERE gm.user_id = u.id) AS groups,
+            COALESCE((SELECT SUM(flat) FROM trades t WHERE t.user_id = u.id AND t.ts > ?), 0) AS limit_buys
+     FROM users u ORDER BY u.created`).bind(now() - LIMIT_BUY_WINDOW).all<Row>(), await ranking(ctx.db, true)];
   const worth = new Map(board.map(r => [r.id, r]));
-  return {mail_ready: mailReady(ctx.env), users: results.map(u => ({...u, is_admin: isAdmin(ctx.env, u), notify: u.notify !== 0,
+  return {mail_ready: mailReady(ctx.env), limit_buy_warn: LIMIT_BUY_WARN, users: results.map(u => ({...u, is_admin: isAdmin(ctx.env, u), notify: u.notify !== 0,
     balance: worth.get(u.id)?.balance ?? 0, net_worth: worth.get(u.id)?.net_worth ?? 0}))};
 }
 

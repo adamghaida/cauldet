@@ -336,8 +336,8 @@ async function threadFor(ctx: Ctx, m: MarketRow) {
 async function marketDetail(ctx: Ctx, id: number) {
   const m = await getMarket(ctx.db, id, uidOf(ctx));
   const can_resolve = !!ctx.user && (!!ctx.user.is_admin || m.group_owner === ctx.user.id);
-  // Sub-markets can be added by whoever made the market or can resolve it, while it is open.
-  const can_add = !!ctx.user && m.parent_id == null && m.status === "open" && (can_resolve || m.creator_id === ctx.user.id);
+  // Sub-markets can be added only by whoever made the market, while it is open.
+  const can_add = !!ctx.user && m.parent_id == null && m.status === "open" && m.creator_id === ctx.user.id;
   const under = m.parent_id == null
     ? (await ctx.db.prepare(MARKET_SELECT + " WHERE m.parent_id = ? ORDER BY m.id").bind(id).all<MarketRow>()).results : [];
   if (m.multi) { // a question with several answers: nothing is traded here, only on its answers
@@ -367,6 +367,10 @@ async function marketDetail(ctx: Ctx, id: number) {
   };
 }
 
+// Two questions are the same if they match once case, accents, punctuation and spacing are ignored.
+const plain = (q: string): string => q.normalize("NFKD").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+const sameQuestion = (a: string, b: string): boolean => plain(a) === plain(b);
+
 async function createMarket(ctx: Ctx, data: Body) {
   const user = account(ctx);
   const question = typeof data.question === "string" ? data.question.trim() : "";
@@ -391,6 +395,11 @@ async function createMarket(ctx: Ctx, data: Body) {
       "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?").bind(groupId, user.id).first();
     if (!member) throw new ApiError(403, "Join that group before adding a market to it.");
   }
+  // No duplicates: an open market already asking the same thing, in the same place, is the one to trade on.
+  const {results: open} = await ctx.db.prepare(
+    "SELECT question FROM markets WHERE status = 'open' AND parent_id IS NULL AND group_id IS ?").bind(groupId).all<{question: string}>();
+  const same = open.find(o => sameQuestion(o.question, question));
+  if (same) throw new ApiError(409, `There's already an open market asking that: "${same.question}"`);
   const insert = "INSERT INTO markets (question, description, creator_id, b, closes_at, created, group_id, multi, parent_id, answer, q_no) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
   const res = await ctx.db.prepare(insert)
     .bind(question, description, user.id, LIQUIDITY, closesAt, now(), groupId, answers ? 1 : 0, null, null, 0).run();
@@ -421,9 +430,7 @@ async function addAnswer(ctx: Ctx, id: number, data: Body) {
   const m = await getMarket(db, id, user.id);
   if (m.parent_id != null) throw new ApiError(400, "A sub-market can't have sub-markets of its own.");
   if (m.status !== "open" || m.closes_at <= now()) throw new ApiError(400, "This market is no longer open.");
-  if (!user.is_admin && m.group_owner !== user.id && m.creator_id !== user.id) {
-    throw new ApiError(403, "Only the market's creator or the admin can add to it.");
-  }
+  if (m.creator_id !== user.id) throw new ApiError(403, "Only the market's creator can add to it.");
   const {results} = await db.prepare("SELECT answer FROM markets WHERE parent_id = ?").bind(id).all<{answer: string}>();
   if (results.length >= MAX_ANSWERS) throw new ApiError(400, `A market can have at most ${MAX_ANSWERS}.`);
   if (results.some(r => r.answer.toLowerCase() === answer.toLowerCase())) throw new ApiError(400, "That one already exists.");

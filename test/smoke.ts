@@ -65,6 +65,8 @@ async function run(): Promise<void> {
   r = await call("bob", "/markets", {question: "   ", description: "", closes_at: closes}); check("blank question refused", r.status === 400, r);
   r = await call("bob", "/markets", {question: "Rain?", description: "", closes_at: closes - 2 * 86400}); check("past closing time refused", r.status === 400, r);
   r = await call("bob", "/markets", {question: "Rain tomorrow?", description: "Any rain.", closes_at: closes}); check("create market", r.status === 200 && r.data.id === 1, r);
+  r = await call("cy", "/markets", {question: "  rain TOMORROW!! ", description: "", closes_at: closes});
+  check("a duplicate of an open market is refused", r.status === 409 && r.data.error.includes("Rain tomorrow?"), r);
   r = await call(null, "/markets"); check("visitor sees markets at 50%", r.data.markets.length === 1 && near(r.data.markets[0].p_yes, 0.5), r);
   r = await call(null, "/markets/1/trade", {side: "yes", action: "buy", amount: 10}); check("visitor can't trade", r.status === 401, r);
   r = await call("ada", "/markets/1/trade", {side: "yes", action: "buy", amount: 100});
@@ -168,7 +170,9 @@ async function run(): Promise<void> {
 
   // --- sub-markets under a yes/no market
   r = await call("cy", "/markets", {question: "Will it snow?", description: "", closes_at: closes}); const snow = r.data.id;
-  r = await call("bob", `/markets/${snow}/answers`, {answer: "Yes, over 10cm"}); check("only the creator or admin adds a sub-market", r.status === 403, r);
+  r = await call("bob", `/markets/${snow}/answers`, {answer: "Yes, over 10cm"}); check("others can't add a sub-market", r.status === 403, r);
+  r = await call("ada", `/markets/${snow}/answers`, {answer: "Yes, over 10cm"}); check("not even the admin: only the creator", r.status === 403, r);
+  r = await call("ada", `/markets/${snow}`); check("so only the creator is offered it", r.data.can_add === false && r.data.can_resolve === true, r.data.can_add);
   r = await call("cy", `/markets/${snow}/answers`, {answer: "Yes, over 10cm"}); check("the creator adds a sub-market", r.status === 200, r);
   const deep = r.data.id;
   r = await call("cy", `/markets/${snow}/answers`, {answer: "yes, over 10CM"}); check("no duplicate sub-markets", r.status === 400, r);

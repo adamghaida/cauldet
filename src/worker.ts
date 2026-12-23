@@ -189,6 +189,11 @@ async function identify(request: Request, env: Env, domain: string): Promise<str
 const userJson = (u: UserRow) => ({id: u.id, name: u.name, email: u.email, balance: u.balance, is_admin: !!u.is_admin,
                         notify: u.notify !== 0, anonymous_mode: u.anonymous_mode !== 0});
 
+// An admin is the first account ever made, or anyone whose Andrew ID is listed in ADMIN_ANDREW_IDS.
+// The list adds admins; it never takes the first account's access away, so leaving it unset
+// can't lock everyone out.
+const isAdmin = (env: Env, u: {is_admin: number; email: string}): boolean => !!u.is_admin || isConfiguredAdmin(env, u.email);
+
 function isConfiguredAdmin(env: Env, email: string | null): boolean {
   const id = email?.match(/^([^@]+)@andrew\.cmu\.edu$/)?.[1];
   return !!id && (env.ADMIN_ANDREW_IDS ?? "").toLowerCase().split(/[\s,]+/).includes(id);
@@ -289,7 +294,7 @@ async function join(ctx: Ctx, data: Body) {
   try {
     await ctx.db.prepare(
       `INSERT INTO users (email, name, balance, is_admin, created, unsub_token)
-       VALUES (?, ?, ?, ?, ?, lower(hex(randomblob(16))))`)
+       VALUES (?, ?, ?, MAX((SELECT COUNT(*) = 0 FROM users), ?), ?, lower(hex(randomblob(16))))`)
       .bind(ctx.email, name, START_BALANCE, Number(isConfiguredAdmin(ctx.env, ctx.email)), now()).run();
   } catch (e) {
     if (messageOf(e).includes("UNIQUE")) throw new ApiError(409, "You already have an account.");
@@ -491,6 +496,11 @@ async function trade(ctx: Ctx, id: number, data: Body) {
       ]);
     const balance = userRow!.results[0]?.balance ?? 0;
     const held = pos!.results.find(row => row.outcome_id === side)?.shares ?? 0;
+    // One position per yes/no market: holding YES and NO at once is a hedge, not a call. Sell one side to take the other.
+    const opposite = !m.outcomes_json && action === "buy" ? pos!.results.find(row => row.outcome_id !== side && row.shares > 0.005) : undefined;
+    if (opposite) {
+      throw new ApiError(400, `You hold ${opposite.outcome_id.toUpperCase()} in this market. Sell it before buying ${side.toUpperCase()}: one position per market.`);
+    }
 
     let shares: number, credits: number;
     if (action === "buy") {
@@ -880,9 +890,9 @@ async function reportSettlement(ctx: Ctx, id: number, data: Body) {
   if (!mailReady(ctx.env)) return {email: "unavailable"};
   if (!saved) return {email: "recently_requested"};
   try {
-    const {results} = await ctx.db.prepare("SELECT email, unsub_token FROM users WHERE notify = 1 AND unsub_token IS NOT NULL")
-      .all<{email: string; unsub_token: string}>();
-    const result = await sendEmails(ctx.env, results.filter(admin => isConfiguredAdmin(ctx.env, admin.email)).map(admin => ({
+    const {results} = await ctx.db.prepare("SELECT email, unsub_token, is_admin FROM users WHERE notify = 1 AND unsub_token IS NOT NULL")
+      .all<{email: string; unsub_token: string; is_admin: number}>();
+    const result = await sendEmails(ctx.env, results.filter(admin => isAdmin(ctx.env, admin)).map(admin => ({
       to: admin.email, token: admin.unsub_token, subject: "Cauldet settlement report",
       heading: "A trader requested a settlement review", lines: [],
       link: `${site(ctx.env)}/#/admin`, linkText: "Open the admin review queue",
@@ -1118,7 +1128,7 @@ async function adminUsers(ctx: Ctx) {
             (SELECT COUNT(*) FROM group_members gm WHERE gm.user_id = u.id) AS groups
      FROM users u ORDER BY u.created`).all<Row>(), await ranking(ctx.db, true)];
   const worth = new Map(board.map(r => [r.id, r]));
-  return {mail_ready: mailReady(ctx.env), users: results.map(u => ({...u, is_admin: isConfiguredAdmin(ctx.env, u.email), notify: u.notify !== 0,
+  return {mail_ready: mailReady(ctx.env), users: results.map(u => ({...u, is_admin: isAdmin(ctx.env, u), notify: u.notify !== 0,
     balance: worth.get(u.id)?.balance ?? 0, net_worth: worth.get(u.id)?.net_worth ?? 0}))};
 }
 
@@ -1389,7 +1399,7 @@ async function handle(request: Request, env: Env, exec: ExecutionContext): Promi
     }
     if (route[3] !== PUBLIC && !ctx.email) throw new ApiError(401, `Sign in with your @${ctx.domain} email first.`);
     if (ctx.email) ctx.user = await ctx.db.prepare("SELECT * FROM users WHERE email = ?").bind(ctx.email).first<UserRow>();
-    if (ctx.user) ctx.user.is_admin = Number(isConfiguredAdmin(env, ctx.user.email));
+    if (ctx.user) ctx.user.is_admin = Number(isAdmin(env, ctx.user));
     if (route[3] === ACCOUNT && !ctx.user) throw new ApiError(403, "Pick a display name first.");
 
     const args = match.slice(1).map(a => /^\d+$/.test(a) ? Number(a) : a); // ids are numbers, invite codes are letters

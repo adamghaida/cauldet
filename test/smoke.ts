@@ -65,10 +65,10 @@ async function run(): Promise<void> {
   // --- accounts
   r = await call(null, "/me"); check("visitor is nobody", r.status === 200 && r.data.user === null && r.data.email === null, r);
   r = await call(null, "/join", {name: "Ghost"}); check("visitor can't join", r.status === 401, r);
-  r = await call("bob", "/join", {name: "Bob"});
-  check("first account without configured ID is not admin", r.status === 200 && !r.data.user.is_admin, r);
   r = await call("ada", "/join", {name: "Ada"});
-  check("configured Andrew ID is admin", r.status === 200 && r.data.user.is_admin && r.data.user.balance === 1000, r);
+  check("the first account is admin", r.status === 200 && r.data.user.is_admin && r.data.user.balance === 1000, r);
+  r = await call("bob", "/join", {name: "Bob"});
+  check("a later account without a configured ID is not admin", r.status === 200 && !r.data.user.is_admin, r);
   r = await call("ada", "/join", {name: "Ada again"}); check("can't join twice", r.status === 409, r);
   await call("cy", "/join", {name: "Cy"});
   r = await call("ada+2", "/me"); check("plus-addresses are not signed in", r.data.email === null, r);
@@ -486,6 +486,13 @@ async function run(): Promise<void> {
     && (await call("cy", `/comments/${comment.data.id}/delete`, {})).status === 200);
   const faq = await fetch(BASE + "/faq");
   check("plain FAQ address serves the app shell", faq.ok && (await faq.text()).includes('id="faq-page"'));
+
+  // --- one position per yes/no market
+  r = await call("bob", "/markets", {question: "Hedge check?", description: "", closes_at: closes}); const hedge = r.data.id;
+  r = await call("cy", `/markets/${hedge}/trade`, {side: "yes", action: "buy", amount: 10}); check("buy one side", r.status === 200, r);
+  r = await call("cy", `/markets/${hedge}/trade`, {side: "no", action: "buy", amount: 10});
+  check("can't buy the other side while holding one", r.status === 400 && r.data.error.includes("one position per market"), r);
+  r = await call("cy", `/markets/${hedge}/trade`, {side: "yes", action: "buy", amount: 10}); check("adding to the side held is fine", r.status === 200, r);
 
   // --- pages
   let page = await fetch(BASE + "/m/1").then(x => x.text());

@@ -166,6 +166,27 @@ async function run(): Promise<void> {
   let evPage = await fetch(BASE + `/m/${ev}`).then(x => x.text());
   check("a question's link preview names the winner", evPage.includes("3 answers · Sara won"), evPage.slice(0, 900));
 
+  // --- sub-markets under a yes/no market
+  r = await call("cy", "/markets", {question: "Will it snow?", description: "", closes_at: closes}); const snow = r.data.id;
+  r = await call("bob", `/markets/${snow}/answers`, {answer: "Yes, over 10cm"}); check("only the creator or admin adds a sub-market", r.status === 403, r);
+  r = await call("cy", `/markets/${snow}/answers`, {answer: "Yes, over 10cm"}); check("the creator adds a sub-market", r.status === 200, r);
+  const deep = r.data.id;
+  r = await call("cy", `/markets/${snow}/answers`, {answer: "yes, over 10CM"}); check("no duplicate sub-markets", r.status === 400, r);
+  r = await call("cy", `/markets/${deep}/answers`, {answer: "deeper"}); check("a sub-market has no sub-markets", r.status === 400, r);
+  r = await call("cy", `/markets/${snow}/trade`, {side: "yes", action: "buy", amount: 20}); check("the main market still trades", r.status === 200, r);
+  r = await call("bob", `/markets/${deep}/trade`, {side: "no", action: "buy", amount: 30}); check("a sub-market trades and starts at 50%", r.status === 200 && r.data.p_yes < 0.5, r);
+  const deepNo = r.data.shares;
+  r = await call(null, `/markets/${snow}`);
+  check("the market lists its sub-markets and keeps its own odds", !r.data.market.multi && r.data.market.answers.length === 1 && r.data.market.answers[0].answer === "Yes, over 10cm"
+    && r.data.market.p_yes > 0.5 && r.data.market.traders === 2, r.data.market);
+  r = await call(null, "/markets"); check("a sub-market isn't listed on its own", r.data.markets.every((m: {id: number}) => m.id !== deep)
+    && r.data.markets.find((m: {id: number}) => m.id === snow).answers.length === 1, r);
+  r = await call(null, `/markets/${deep}`); check("a sub-market names its market", r.data.parent.id === snow && near(r.data.history[0].p, 0.5), r.data.parent);
+  const bobBefore = (await call("bob", "/me")).data.user.balance;
+  r = await call("ada", `/markets/${snow}/resolve`, {outcome: "no"}); check("resolving the market NO", r.status === 200, r);
+  r = await call(null, `/markets/${deep}`); check("resolves its sub-markets NO too", r.data.market.status === "resolved" && r.data.market.outcome === "no", r.data.market);
+  r = await call("bob", "/me"); check("and pays their NO holders", near(r.data.user.balance, bobBefore + deepNo, 1e-6), r);
+
   // --- comments
   r = await call(null, "/markets/1/comments", {body: "hi"}); check("visitor can't comment", r.status === 401, r);
   r = await call("cy", "/markets/1/comments", {body: "   "}); check("blank comment refused", r.status === 400, r);

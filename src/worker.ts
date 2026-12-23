@@ -211,10 +211,10 @@ const marketJson = (m: MarketRow) => ({
   multi: !!m.multi, parent_id: m.parent_id, answer: m.answer,
 });
 
-// A question with several answers, with each answer's odds, most likely first. It counts as
-// resolved once every answer is.
+// A market with the markets under it, most likely first. Those are the answers of a question with
+// several answers (which counts as resolved once every answer is), or a yes/no market's sub-markets.
 function eventJson(m: MarketRow, answers: MarketRow[]) {
-  const done = answers.length > 0 && answers.every(a => a.status !== "open");
+  const done = !!m.multi && answers.length > 0 && answers.every(a => a.status !== "open");
   return {...marketJson(m), status: done ? "resolved" as const : m.status,
     answers: answers.map(a => ({id: a.id, answer: a.answer ?? "", p_yes: priceYes(a.b, a.q_yes, a.q_no), status: a.status, outcome: a.outcome}))
       .sort((a, b) => Number(b.outcome === "yes") - Number(a.outcome === "yes") || b.p_yes - a.p_yes)};
@@ -224,7 +224,7 @@ function eventJson(m: MarketRow, answers: MarketRow[]) {
 function nest(rows: MarketRow[]) {
   const answers = new Map<number, MarketRow[]>();
   for (const r of rows) if (r.parent_id != null) answers.set(r.parent_id, [...(answers.get(r.parent_id) ?? []), r]);
-  return rows.filter(r => r.parent_id == null).map(r => r.multi ? eventJson(r, answers.get(r.id) ?? []) : marketJson(r))
+  return rows.filter(r => r.parent_id == null).map(r => r.multi || answers.has(r.id) ? eventJson(r, answers.get(r.id) ?? []) : marketJson(r))
     .sort((a, b) => Number(b.status === "open") - Number(a.status === "open") || b.created - a.created);
 }
 
@@ -336,14 +336,17 @@ async function threadFor(ctx: Ctx, m: MarketRow) {
 async function marketDetail(ctx: Ctx, id: number) {
   const m = await getMarket(ctx.db, id, uidOf(ctx));
   const can_resolve = !!ctx.user && (!!ctx.user.is_admin || m.group_owner === ctx.user.id);
+  // Sub-markets can be added by whoever made the market or can resolve it, while it is open.
+  const can_add = !!ctx.user && m.parent_id == null && m.status === "open" && (can_resolve || m.creator_id === ctx.user.id);
+  const under = m.parent_id == null
+    ? (await ctx.db.prepare(MARKET_SELECT + " WHERE m.parent_id = ? ORDER BY m.id").bind(id).all<MarketRow>()).results : [];
   if (m.multi) { // a question with several answers: nothing is traded here, only on its answers
-    const {results} = await ctx.db.prepare(MARKET_SELECT + " WHERE m.parent_id = ? ORDER BY m.id").bind(id).all<MarketRow>();
-    return {market: eventJson(m, results), parent: null, can_resolve, history: [], trades: [], position: {yes: 0, no: 0},
+    return {market: eventJson(m, under), parent: null, can_resolve, can_add, history: [], trades: [], position: {yes: 0, no: 0},
       limit_buys: 0, limit_buy_warn: LIMIT_BUY_WARN, comments: await threadFor(ctx, m)};
   }
   const parent = m.parent_id == null ? null
-    : await ctx.db.prepare("SELECT id, question, (SELECT COUNT(*) FROM markets c WHERE c.parent_id = markets.id) AS answers FROM markets WHERE id = ?")
-      .bind(m.parent_id).first<{id: number; question: string; answers: number}>();
+    : await ctx.db.prepare("SELECT id, question, multi, (SELECT COUNT(*) FROM markets c WHERE c.parent_id = markets.id) AS answers FROM markets WHERE id = ?")
+      .bind(m.parent_id).first<{id: number; question: string; multi: number; answers: number}>();
   const [hist, recent, pos, lim] = await ctx.db.batch<Record<string, unknown>>([
     ctx.db.prepare(`SELECT ts, p FROM (SELECT id, ts, p_yes_after AS p FROM trades WHERE market_id = ?
                     ORDER BY id DESC LIMIT 1000) ORDER BY id`).bind(id), // the chart shows the latest 1,000 trades
@@ -353,9 +356,9 @@ async function marketDetail(ctx: Ctx, id: number) {
     ctx.db.prepare(`SELECT ${LIMIT_BUYS} AS n`).bind(ctx.user ? ctx.user.id : -1, now() - LIMIT_BUY_WINDOW),
   ]);
   return {
-    market: marketJson(m), parent,
-    can_resolve,
-    history: [{ts: m.created, p: parent ? 1 / Math.max(2, parent.answers) : 0.5}, ...hist!.results], // where the price started
+    market: under.length ? eventJson(m, under) : marketJson(m), parent,
+    can_resolve, can_add,
+    history: [{ts: m.created, p: parent?.multi ? 1 / Math.max(2, parent.answers) : 0.5}, ...hist!.results], // where the price started
     trades: recent!.results,
     position: pos!.results[0] || {yes: 0, no: 0},
     // This week's buys at the limit's flat price, and the point past which the page warns about them.
@@ -406,6 +409,28 @@ async function createMarket(ctx: Ctx, data: Body) {
   }
   ctx.later(notifyNewMarket(ctx.env, ctx.db, res.meta.last_row_id));
   if (!ctx.env.DEV_EMAIL) ctx.later(prepareCard(ctx.env, res.meta.last_row_id)); // not in local development: it starts a browser
+  return {id: res.meta.last_row_id};
+}
+
+// Adds a market under another: a sub-market of a yes/no market ("Yes, and it's X"), or one more
+// answer to a question with several. It trades like any market and starts at 50%, or for an added
+// answer at even odds with the others.
+async function addAnswer(ctx: Ctx, id: number, data: Body) {
+  const {db} = ctx, user = account(ctx);
+  const answer = textField(data, "answer", 1, 60, "Sub-market");
+  const m = await getMarket(db, id, user.id);
+  if (m.parent_id != null) throw new ApiError(400, "A sub-market can't have sub-markets of its own.");
+  if (m.status !== "open" || m.closes_at <= now()) throw new ApiError(400, "This market is no longer open.");
+  if (!user.is_admin && m.group_owner !== user.id && m.creator_id !== user.id) {
+    throw new ApiError(403, "Only the market's creator or the admin can add to it.");
+  }
+  const {results} = await db.prepare("SELECT answer FROM markets WHERE parent_id = ?").bind(id).all<{answer: string}>();
+  if (results.length >= MAX_ANSWERS) throw new ApiError(400, `A market can have at most ${MAX_ANSWERS}.`);
+  if (results.some(r => r.answer.toLowerCase() === answer.toLowerCase())) throw new ApiError(400, "That one already exists.");
+  const headStart = m.multi ? LIQUIDITY * Math.log(Math.max(1, results.length)) : 0;
+  const res = await db.prepare(`INSERT INTO markets (question, description, creator_id, b, closes_at, created, group_id, multi, parent_id, answer, q_no)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`)
+    .bind(`${m.question} — ${answer}`, m.description, user.id, LIQUIDITY, m.closes_at, now(), m.group_id, id, answer, headStart).run();
   return {id: res.meta.last_row_id};
 }
 
@@ -518,15 +543,21 @@ async function resolve(ctx: Ctx, id: number, data: Body) {
     }
     if (m.multi) throw new ApiError(400, "This question has several answers. Pick the winning one.");
     if (m.status !== "open") throw new ApiError(400, "Already resolved.");
+    // A yes/no market's sub-markets are bets on how it comes out YES. If it resolves NO, none of them
+    // happened, so they resolve NO with it. If it resolves YES they stay open to be resolved one by one.
+    const under = outcome === "no" && m.parent_id == null
+      ? (await db.prepare("SELECT id, version FROM markets WHERE parent_id = ? AND status = 'open'").bind(id).all<{id: number; version: number}>()).results : [];
+    const ts = now();
     // Each winning share pays 1 credit; losing shares pay nothing.
-    await db.batch([
-      guard(db, id, m.version),
+    await db.batch([{id, version: m.version}, ...under].flatMap(k => [
+      guard(db, k.id, k.version),
       db.prepare(`UPDATE users SET balance = balance + (
                     SELECT ${outcome} FROM positions p WHERE p.user_id = users.id AND p.market_id = ?)
-                  WHERE id IN (SELECT user_id FROM positions WHERE market_id = ?)`).bind(id, id),
+                  WHERE id IN (SELECT user_id FROM positions WHERE market_id = ?)`).bind(k.id, k.id),
       db.prepare("UPDATE markets SET status = 'resolved', outcome = ?, resolved_at = ?, version = version + 1 WHERE id = ?")
-        .bind(outcome, now(), id),
-    ]);
+        .bind(outcome, ts, k.id),
+    ]));
+    for (const k of under) ctx.later(notifyResolved(ctx.env, ctx.db, k.id));
     ctx.later(notifyResolved(ctx.env, ctx.db, id));
     return {ok: true};
   });
@@ -869,6 +900,7 @@ const ROUTES: Route[] = [ // method, path pattern, handler, who
   ["POST", /^\/api\/markets\/(\d+)\/trade$/, trade, ACCOUNT],
   ["POST", /^\/api\/markets\/(\d+)\/resolve$/, resolve, ACCOUNT],
   ["POST", /^\/api\/markets\/(\d+)\/resolve-answer$/, resolveAnswer, ACCOUNT],
+  ["POST", /^\/api\/markets\/(\d+)\/answers$/, addAnswer, ACCOUNT],
   ["POST", /^\/api\/markets\/(\d+)\/comments$/, addComment, ACCOUNT],
   ["POST", /^\/api\/comments\/(\d+)\/delete$/, deleteComment, ACCOUNT],
   ["GET", /^\/api\/portfolio$/, portfolio, ACCOUNT],

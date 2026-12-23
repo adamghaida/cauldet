@@ -149,6 +149,7 @@ function marketCard(m: Market, inGroup = false): HTMLElement {
       h("div", {class: "pct"}, pct(m.p_yes), h("small", null, "chance")), statusTag(m)),
     h("div", {class: "meter"}, h("i", {style: "width:" + m.p_yes * 100 + "%"}))]),
     h("div", {class: "meta"}, (m.group && !inGroup ? m.group.name + " · " : "") +
+      (!m.multi && m.answers?.length ? m.answers.length + " sub-market" + (m.answers.length === 1 ? "" : "s") + " · " : "") +
       cr(m.volume) + " cr volume · " + m.traders + " trader" + (m.traders === 1 ? "" : "s") +
       (m.status === "open" ? " · closes " + when(m.closes_at) : "")));
 }
@@ -285,9 +286,9 @@ function eventView(id: string, m: Market, canResolve: boolean, comments: Comment
 }
 
 async function marketView(id: string): Promise<HTMLElement> {
-  const {market: m, history, trades, position, can_resolve, comments: firstComments, limit_buys, limit_buy_warn, parent} = await api<{
+  const {market: m, history, trades, position, can_resolve, comments: firstComments, limit_buys, limit_buy_warn, parent, can_add} = await api<{
     market: Market; history: PricePoint[]; trades: Trade[]; position: Position; can_resolve: boolean; comments: Comment[];
-    limit_buys: number; limit_buy_warn: number; parent: {id: number; question: string} | null}>("/markets/" + id);
+    limit_buys: number; limit_buy_warn: number; parent: {id: number; question: string} | null; can_add: boolean}>("/markets/" + id);
   document.title = m.question + " · Cauldet";
   if (m.multi) return eventView(id, m, can_resolve, firstComments);
   const tradable = m.status === "open" && !isClosed(m);
@@ -395,6 +396,24 @@ async function marketView(id: string): Promise<HTMLElement> {
 
   const discussion = discussionFor(id, firstComments);
 
+  // Sub-markets: bets within this one ("Yes, and it's X"), each a market of its own.
+  const subs = m.answers ?? [];
+  const subName = h("input", {type: "text", maxlength: "60", placeholder: "Yes, and…"}), subErr = h("div", {class: "err"});
+  const subAdd: HTMLButtonElement = h("button", {type: "button", onclick: async () => {
+    if (!subName.value.trim() || subAdd.disabled) return;
+    subAdd.disabled = true;
+    try { await api(`/markets/${id}/answers`, {answer: subName.value}); render(); }
+    catch (e) { subErr.textContent = messageOf(e); subAdd.disabled = false; }
+  }}, "Add");
+  const subCard = (subs.length > 0 || can_add) && h("div", {class: "card"}, h("h2", null, "Sub-markets"),
+    h("p", {class: "meta", style: "margin:0 0 4px"}, "Bets on how this comes out YES. Each has its own odds; if this market resolves NO, they all resolve NO."),
+    subs.map(a => h("a", {href: "#/m/" + a.id, class: "answer"},
+      h("span", {class: "name"}, a.answer),
+      a.status === "open" ? h("span", {class: "odds"}, pct(a.p_yes))
+        : h("span", {class: "tag " + (a.outcome ?? "")}, a.outcome === "yes" ? "Yes" : "No"),
+      h("div", {class: "meter"}, h("i", {style: "width:" + (a.status === "open" ? a.p_yes : Number(a.outcome === "yes")) * 100 + "%"})))),
+    can_add && h("div", {class: "cmtbox"}, subName, h("div", {class: "row"}, subErr, subAdd)));
+
   const shareUrl = location.origin + "/m/" + m.id;
   const share: HTMLButtonElement = h("button", {class: "link", onclick: async () => {
     const line = m.status === "resolved" ? "Resolved " + OUTCOME(m) : pct(m.p_yes) + " chance of YES";
@@ -416,6 +435,7 @@ async function marketView(id: string): Promise<HTMLElement> {
           h("div", {class: "pctrow", style: "display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:10px"},
             h("div", {class: "pct"}, pct(m.p_yes), h("small", null, "chance of YES")), statusTag(m)),
           chart(history)),
+        subCard,
         m.description && h("div", {class: "card"}, h("h2", null, "Resolution criteria"), h("div", {class: "desc"}, m.description)),
         h("div", {class: "card"}, h("h2", null, "Recent trades"),
           trades.length ? h("table", null, trades.map(t => h("tr", null,

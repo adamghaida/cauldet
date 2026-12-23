@@ -6,6 +6,8 @@ interface Env {
   /** Cloudflare's hosted browser, for drawing link-preview pictures. */
   BROWSER?: BrowserRun;
   ALLOWED_DOMAIN?: string;
+  /** Comma-separated Andrew IDs allowed to administer Cauldet. */
+  ADMIN_ANDREW_IDS?: string;
   ACCESS_TEAM_DOMAIN?: string;
   ACCESS_AUD?: string;
   MAIL_FROM?: string;

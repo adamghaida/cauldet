@@ -3,6 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<script>
+  // Apply the saved theme before the first paint.
+  let savedTheme;
+  try { savedTheme = localStorage.getItem("cauldet-theme"); } catch {}
+  document.documentElement.dataset.theme = savedTheme === "light" || savedTheme === "dark"
+    ? savedTheme : matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+</script>
 <title>Cauldet</title>
 <meta name="description" content="cmu prediction market">
 <meta property="og:title" content="Cauldet">
@@ -12,124 +19,55 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@300;400;500;600&display=swap">
-<style>
-  /* Swiss minimal: white ground, black hairlines, one red accent, large thin numerals. */
-  :root {
-    --bg: #ffffff; --ink: #0a0a0a; --muted: #5c5c5c; --line: #e4e4e4; --accent: #c41230;
-    --sans: "Hanken Grotesk", "Helvetica Neue", Helvetica, Arial, sans-serif;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--ink); font: 400 15px/1.5 var(--sans); -webkit-font-smoothing: antialiased; }
-  a { color: inherit; text-decoration: none; }
-  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  header { background: var(--bg); position: sticky; top: 0; z-index: 5; }
-  .bar { max-width: 1040px; margin: 0 auto; padding: 18px 24px; display: flex; align-items: center; gap: 28px; flex-wrap: wrap; }
-  .logo { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 18px; letter-spacing: -0.02em; }
-  .logo::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
-  nav { display: flex; gap: 22px; flex: 1 1 auto; white-space: nowrap; }
-  nav a { font-size: 14px; padding-bottom: 2px; border-bottom: 1px solid transparent; }
-  nav a.on, nav a:hover { border-bottom-color: var(--ink); }
-  .who { display: flex; align-items: center; gap: 16px; font-size: 14px; }
-  .bal { font-weight: 500; font-variant-numeric: tabular-nums; }
-  main { max-width: 1040px; margin: 0 auto; padding: 28px 24px 72px; }
-  h1 { font-size: clamp(34px, 6vw, 60px); font-weight: 500; letter-spacing: -0.04em; line-height: 1; margin: 0 0 10px; text-wrap: balance; }
-  h1.q { font-size: clamp(28px, 4.2vw, 44px); letter-spacing: -0.03em; line-height: 1.08; }
-  h2 { font-size: 14px; font-weight: 600; margin: 0 0 12px; }
-  .sub { color: var(--muted); font-size: 14px; margin: 0 0 24px; }
-  .card { border-top: 1px solid var(--ink); padding: 14px 0 22px; }
-  .grid { display: flex; flex-direction: column; counter-reset: mkt; }
-  .mkt { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; column-gap: 16px; row-gap: 10px;
-         grid-template-areas: "n q p" "n m p" "n t p"; align-items: start; padding: 14px 0 26px; }
-  .mkt::before { grid-area: n; counter-increment: mkt; content: counter(mkt, decimal-leading-zero); font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; padding-top: 5px; }
-  .mkt .q { grid-area: q; font-size: 22px; font-weight: 500; line-height: 1.25; letter-spacing: -0.01em; }
-  .mkt:hover .q { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 4px; }
-  .mkt .row { grid-area: p; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; min-width: 110px; }
-  .mkt .meter { grid-area: m; }
-  .mkt .meta { grid-area: t; }
-  .pct { font-size: 56px; font-weight: 300; line-height: 0.95; letter-spacing: -0.04em; font-variant-numeric: tabular-nums; }
-  .pct small { display: block; font-size: 12px; font-weight: 400; letter-spacing: 0; color: var(--muted); margin-top: 6px; text-align: right; }
-  .pctrow .pct small { text-align: left; }
-  .meter { height: 2px; background: var(--line); }
-  .meter i { display: block; height: 100%; background: var(--accent); }
-  .meta { color: var(--muted); font-size: 13px; }
-  .tag { display: inline-block; padding: 1px 8px; font-size: 12px; font-weight: 500; border: 1px solid var(--ink); white-space: nowrap; }
-  .tag.yes { background: var(--ink); color: #fff; } .tag.no { background: #fff; color: var(--ink); }
-  .tag.closed { border-color: var(--muted); color: var(--muted); }
-  .two { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 40px; align-items: start; }
-  @media (max-width: 800px) { .two { grid-template-columns: minmax(0, 1fr); gap: 0; } }
-  .stack { display: flex; flex-direction: column; }
-  button, .btn { font: inherit; font-weight: 500; min-height: 44px; border: 1px solid var(--ink); background: #fff;
-                 color: var(--ink); border-radius: 0; padding: 8px 18px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
-  button:hover, .btn:hover { background: var(--ink); color: #fff; }
-  button.primary, .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
-  button.primary:hover, .btn.primary:hover { background: #9d0e26; border-color: #9d0e26; }
-  button.yes.on, button.no.on { background: var(--ink); color: #fff; }
-  button:disabled { opacity: .5; cursor: default; }
-  button.link { min-height: 0; border: 0; background: none; padding: 0; color: var(--muted); font-weight: 400; text-decoration: underline; text-underline-offset: 3px; }
-  button.link:hover { background: none; color: var(--ink); }
-  .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }
-  .tabs { display: flex; gap: 20px; margin-bottom: 16px; }
-  .tabs button { min-height: 0; border: 0; background: none; padding: 0 0 3px; color: var(--muted); border-bottom: 1px solid transparent; font-weight: 600; font-size: 14px; }
-  .tabs button:hover { background: none; color: var(--ink); }
-  .tabs button.on { color: var(--ink); border-bottom-color: var(--ink); }
-  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 2px; }
-  input, textarea { font: inherit; width: 100%; padding: 10px 0; border: 0; border-bottom: 1px solid var(--ink); border-radius: 0; background: transparent; color: var(--ink); }
-  textarea { border: 1px solid var(--ink); padding: 10px 12px; margin-top: 6px; }
-  select { font: inherit; width: 100%; padding: 10px 0; border: 0; border-bottom: 1px solid var(--ink); border-radius: 0; background: transparent; color: var(--ink); }
-  input:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 1px 0 var(--accent); }
-  input::placeholder, textarea::placeholder { color: #8a8a8a; }
-  .field { margin-bottom: 20px; }
-  .hint { color: var(--muted); font-size: 13px; margin-top: 6px; }
-  .preview { font-size: 13px; color: var(--muted); margin: 12px 0 16px; min-height: 40px; }
-  .preview b { color: var(--ink); font-weight: 600; }
-  .err { color: var(--accent); font-size: 13px; min-height: 20px; margin-top: 10px; }
-  table { width: 100%; border-collapse: collapse; }
-  th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 400; }
-  th, td { padding: 11px 8px 11px 0; border-bottom: 1px solid var(--line); }
-  tr:last-child td { border-bottom: 0; }
-  .num { text-align: right; padding-right: 0; font-variant-numeric: tabular-nums; }
-  .up { color: var(--ink); font-weight: 600; } .down { color: var(--accent); }
-  .narrow { max-width: 420px; margin: 40px auto; }
-  .narrow h1 { font-size: 34px; letter-spacing: -0.03em; }
-  .wide { max-width: 640px; }
-  .head { display: flex; justify-content: space-between; align-items: end; gap: 16px; margin-bottom: 8px; flex-wrap: wrap; }
-  .desc { white-space: pre-wrap; }
-  .warn { color: var(--accent); margin-bottom: 8px; }
-  .arow { display: flex; justify-content: space-between; gap: 12px; font-size: 14px; padding: 2px 0; }
-  .arow span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .arow.more { color: var(--muted); font-size: 13px; }
-  .answer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 16px; align-items: baseline; padding: 14px 0; border-top: 1px solid var(--line); }
-  .answer:first-of-type { border-top: 0; }
-  .answer .name { font-size: 18px; font-weight: 500; overflow-wrap: anywhere; }
-  .answer .odds { font-size: 26px; font-weight: 300; letter-spacing: -0.02em; }
-  .answer .meter { grid-column: 1 / -1; }
-  .answer:hover .name { text-decoration: underline; text-underline-offset: 3px; }
-  .crumb { margin: 0 0 6px; font-size: 14px; color: var(--muted); }
-  .crumb a:hover { color: var(--ink); }
-  [hidden] { display: none !important; }
-  .cmt { padding: 14px 0; border-top: 1px solid var(--line); }
-  .cmt:first-child { border-top: 0; padding-top: 2px; }
-  .cmt .by { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; font-size: 13px; color: var(--muted); }
-  .cmt .by b { color: var(--ink); font-weight: 600; font-size: 14px; }
-  .cmt .body { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; }
-  .talk { margin: 8px 360px 0 0; } /* lines up with the left column */
-  @media (max-width: 800px) { .talk { margin-right: 0; } }
-  .cmtbox { margin-top: 16px; }
-  .cmtbox .row { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-top: 10px; }
-  .cmtbox .err { margin-top: 0; }
-  .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; margin-bottom: 8px; }
-  .stats .pct { font-size: clamp(28px, 5vw, 48px); margin-top: 6px; }
-  @media (max-width: 560px) { .stats { grid-template-columns: minmax(0, 1fr); gap: 0; } .mkt { grid-template-columns: 28px minmax(0, 1fr) auto; } .pct { font-size: 40px; } }
-  svg text { font-size: 11px; fill: var(--muted); font-family: var(--sans); }
-  footer { max-width: 1040px; margin: 0 auto; padding: 0 24px 36px; color: var(--muted); font-size: 12px; }
-  .empty { color: var(--muted); padding: 30px 0; }
-  @media (prefers-reduced-motion: no-preference) { button, .btn, nav a { transition: background .12s, color .12s, border-color .12s; } }
-</style>
+<link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+<a class="skip" href="#app">Skip to content</a>
 <header><div class="bar" id="bar"></div></header>
-<main id="app"></main>
-<footer>Credits (cr) are in-game points only. They have no cash value and can't be bought, sold or cashed out.</footer>
+<div id="feedback" role="status"></div>
+<main id="app" tabindex="-1"><p class="empty" role="status">Loading Cauldet…</p></main>
+<footer>
+  <div class="footer-links">
+    <h2 id="about-heading">About Cauldet</h2>
+    <a class="profile-link" href="/faq">FAQ</a>
+  </div>
+  <p>Cauldet is an independent student project for the campus community. It is not affiliated with or endorsed by Carnegie Mellon University.</p>
+</footer>
+<template id="faq-page">
+    <section class="faq wide" aria-labelledby="faq-heading">
+      <h1 id="faq-heading">Frequently asked questions</h1>
+      <details class="disclosure">
+        <summary>What are credits?</summary>
+        <p>Every account starts with 1,000 credits. Credits are in-game points with no cash value. They can't be bought or cashed out.</p>
+      </details>
+      <details class="disclosure">
+        <summary>How are market prices and trade costs calculated?</summary>
+        <p>The automated market maker uses the logarithmic market scoring rule (LMSR). Each outcome is weighted by the exponential of its net share quantity divided by a liquidity constant. Its price is that weight divided by the sum of all outcome weights. A price of 0.65 credits is shown as 65%.</p>
+        <p>Outcomes start at equal prices. Buying raises an outcome's price, and selling lowers it. Market trades are priced across the full change in price, so a large order can have a different average price from the one shown before the trade.</p>
+      </details>
+      <details class="disclosure">
+        <summary>How are markets settled?</summary>
+        <p>The site admin or a market's group owner uses the published resolution criteria to settle it. Each winning share pays 1 credit. Other shares pay zero. Traders can flag an inaccurate settlement for admin review.</p>
+      </details>
+      <details class="disclosure">
+        <summary>How are portfolio value and profit calculated?</summary>
+        <p>Portfolio value adds your credit balance to the current value of your open shares. For example, 20 shares at 0.65 credits are worth 13 credits.</p>
+        <p>Realized profit or loss is what you received from sales and settlements minus the cost of those shares. Unrealized profit or loss is what your remaining shares are worth at current prices minus their cost. Cost is tracked as a weighted average for each outcome.</p>
+      </details>
+      <details class="disclosure">
+        <summary>How does the leaderboard rank people?</summary>
+        <p>The public leaderboard ranks accounts by net worth, highest first. It adds credit balances to the current value of open positions. Holdings, trades, and settlements from private markets are excluded from the calculation. Accounts in anonymous mode are hidden.</p>
+      </details>
+      <details class="disclosure">
+        <summary>How is a creator’s reputation calculated?</summary>
+        <p>Everyone starts with 10 reputation points. After a public market settles, traders who took part can each vote once. An accurate vote adds one point to the creator's reputation, and an inaccurate vote subtracts one. Creators can privately report suspected coordinated downvoting from their profile.</p>
+      </details>
+      <details class="disclosure">
+        <summary>Will there be prizes for top leaderboard finishers?</summary>
+        <p>We may offer prizes for top finishers in future leaderboard competitions. Any prizes, eligibility rules, and scoring dates would be announced before a competition begins.</p>
+      </details>
+    </section>
+</template>
 <script src="/app.js"></script>
 </body>
 </html>

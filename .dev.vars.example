@@ -1,3 +1,4 @@
 # Copy to .dev.vars for local development. Never set DEV_EMAIL on the deployed Worker:
 # it switches the Cloudflare Access sign-in check off and treats every request as this user.
 DEV_EMAIL = "dev@andrew.cmu.edu"
+ADMIN_ANDREW_IDS = "dev"

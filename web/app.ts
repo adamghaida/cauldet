@@ -50,6 +50,9 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs?: Attrs | null, 
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v == null || v === false) continue;
     if (typeof v === "function") el.addEventListener(k.slice(2), v);
+    // Links are written "#/m/3" in this file and come out as plain "/m/3": that is the address a
+    // chat app can preview (it never sees anything after a "#").
+    else if (k === "href" && typeof v === "string" && v.startsWith("#/")) el.setAttribute(k, v.slice(1));
     else if (k === "class") el.className = String(v);
     else el.setAttribute(k, v === true ? "" : String(v));
   }
@@ -109,12 +112,20 @@ function statusTag(m: Market): HTMLElement | null {
 }
 
 // Where "Sign in" goes: CMU sign-in for a visitor, the display-name step for someone signed in.
-const signInHref = (): string => myEmail ? "#/join" : "/login?next=" + encodeURIComponent(location.hash.slice(1) || "/");
+const signInHref = (): string => myEmail ? "/join" : "/login?next=" + encodeURIComponent(location.pathname);
+
+// Moves to another page of the site without reloading it. Sign-in is a real page load.
+function go(to: string, replace = false): void {
+  if (to.startsWith("/login")) { location.replace(to); return; }
+  history[replace ? "replaceState" : "pushState"](null, "", to);
+  window.scrollTo(0, 0);
+  render();
+}
 const signInText = (): string => myEmail ? "Join" : "Sign in";
 
 // ---- header ----
 function renderBar(): void {
-  const route = location.hash.slice(1) || "/";
+  const route = location.pathname;
   const link = (href: string, text: string) => h("a", {href: "#" + href, class: route === href ? "on" : ""}, text);
   byId("bar").replaceChildren(...flatten([
     h("a", {href: "#/", class: "logo"}, "cauldet"),
@@ -459,7 +470,7 @@ function field(labelText: string, input: HTMLElement, hint?: string): HTMLElemen
 }
 
 function joinView(): HTMLElement {
-  if (user) { location.hash = "#/"; return h("div"); }
+  if (user) { go("/", true); return h("div"); }
   if (!myEmail) { location.replace("/login?next=/join"); return h("div"); }
   const name = h("input", {type: "text", autocomplete: "nickname", maxlength: "40"});
   const err = h("div", {class: "err"});
@@ -468,7 +479,7 @@ function joinView(): HTMLElement {
     try { // someone who arrived by invite link goes back to it once they have a name
       user = (await api<{user: User}>("/join", {name: name.value})).user;
       const back = sessionStorage.getItem("afterJoin"); sessionStorage.removeItem("afterJoin");
-      location.hash = "#" + (back || "/");
+      go(back || "/");
     }
     catch (ex) { err.textContent = messageOf(ex); }
   }},
@@ -480,7 +491,7 @@ function joinView(): HTMLElement {
 }
 
 async function newMarketView(groupId?: string): Promise<HTMLElement> {
-  if (!user) { location.replace(signInHref()); return h("div"); }
+  if (!user) { go(signInHref(), true); return h("div"); }
   const mine = (await api<{groups: Group[]}>("/groups")).groups.filter(g => g.is_member);
   const where = h("select", null, h("option", {value: ""}, "Everyone (campus-wide)"),
     mine.map(g => h("option", {value: g.id, selected: String(g.id) === groupId}, g.name + (g.is_private ? " (private)" : ""))));
@@ -513,7 +524,7 @@ async function newMarketView(groupId?: string): Promise<HTMLElement> {
           ? [...answerList.querySelectorAll("input")].map(i => i.value.trim()).filter(Boolean) : undefined;
         const {id} = await api<{id: number}>("/markets", {question: q.value, description: d.value, closes_at: new Date(c.value).getTime() / 1000,
           group_id: where.value ? Number(where.value) : null, answers});
-        location.hash = "#/m/" + id;
+        go("/m/" + id);
       } catch (ex) { err.textContent = messageOf(ex); }
     }},
       field("Question", q),
@@ -525,7 +536,7 @@ async function newMarketView(groupId?: string): Promise<HTMLElement> {
 }
 
 async function portfolioView(): Promise<HTMLElement> {
-  if (!user) { location.replace(signInHref()); return h("div"); }
+  if (!user) { go(signInHref(), true); return h("div"); }
   const {positions} = await api<{positions: Holding[]}>("/portfolio");
   const open = positions.filter(p => p.status === "open");
   const holdings = open.reduce((s, p) => s + p.value, 0);
@@ -555,7 +566,7 @@ async function leaderboardView(): Promise<HTMLElement> {
 
 // ---- settings ----
 function settingsView(): HTMLElement {
-  if (!user) { location.replace(signInHref()); return h("div"); }
+  if (!user) { go(signInHref(), true); return h("div"); }
   const box = h("input", {type: "checkbox", checked: user.notify, style: "width:auto;margin:0 8px 0 0"});
   const note = h("div", {class: "hint"});
   box.addEventListener("change", async () => {
@@ -574,7 +585,7 @@ function settingsView(): HTMLElement {
 
 // ---- admin ----
 async function adminView(): Promise<HTMLElement> {
-  if (!user || !user.is_admin) { location.replace("#/"); return h("div"); }
+  if (!user || !user.is_admin) { go("/", true); return h("div"); }
   const {users, mail_ready, limit_buy_warn} = await api<{users: Person[]; mail_ready: boolean; limit_buy_warn: number}>("/admin/users");
   const mailNote = h("span", {class: "meta"}, mail_ready ? "Email is set up." : "Email isn't set up yet, so nothing is being sent.");
   const test: HTMLButtonElement = h("button", {onclick: async () => {
@@ -628,7 +639,7 @@ async function groupsView(): Promise<HTMLElement> {
 }
 
 function newGroupView(): HTMLElement {
-  if (!user) { location.replace(signInHref()); return h("div"); }
+  if (!user) { go(signInHref(), true); return h("div"); }
   const name = h("input", {type: "text", maxlength: "60", placeholder: "CS 15-122 section B"});
   const desc = h("textarea", {rows: "3", maxlength: "500", placeholder: "What this group is for."});
   const priv = h("input", {type: "checkbox", style: "width:auto;margin:0 8px 0 0"});
@@ -640,7 +651,7 @@ function newGroupView(): HTMLElement {
       e.preventDefault();
       try {
         const {id} = await api<{id: number}>("/groups", {name: name.value, description: desc.value, is_private: priv.checked});
-        location.hash = "#/g/" + id;
+        go("/g/" + id);
       } catch (ex) { err.textContent = messageOf(ex); }
     }},
       field("Group name", name), field("Description (optional)", desc),
@@ -680,7 +691,7 @@ async function groupView(id: string): Promise<HTMLElement> {
 
 async function inviteView(code: string): Promise<HTMLElement> {
   const {group: g} = await api<{group: Group}>("/invites/" + code);
-  if (g.is_member) { location.replace("#/g/" + g.id); return h("div"); }
+  if (g.is_member) { go("/g/" + g.id, true); return h("div"); }
   if (!user) sessionStorage.setItem("afterJoin", "/i/" + code);
   const err = h("div", {class: "err"});
   return h("div", {class: "card narrow"},
@@ -689,7 +700,7 @@ async function inviteView(code: string): Promise<HTMLElement> {
     h("p", {class: "sub"}, (g.is_private ? "Private group" : "Group") + " · run by " + g.owner + " · " + g.members + " member" + (g.members === 1 ? "" : "s")),
     g.description && h("p", {class: "desc"}, g.description),
     user ? h("button", {class: "primary", style: "width:100%", onclick: async () => {
-        try { const r = await api<{id: number}>(`/invites/${code}/join`, {}); location.hash = "#/g/" + r.id; } catch (e) { err.textContent = messageOf(e); }
+        try { const r = await api<{id: number}>(`/invites/${code}/join`, {}); go("/g/" + r.id); } catch (e) { err.textContent = messageOf(e); }
       }}, "Join group")
       : h("a", {href: myEmail ? "#/join" : "/login?next=/i/" + code, class: "btn primary", style: "width:100%"}, myEmail ? "Pick a display name first" : "Sign in with CMU email to join"),
     err);
@@ -699,7 +710,7 @@ async function inviteView(code: string): Promise<HTMLElement> {
 let renderSeq = 0;
 async function render(): Promise<void> {
   const seq = ++renderSeq;
-  const route = location.hash.slice(1) || "/";
+  const route = location.pathname;
   renderBar();
   const app = byId("app");
   document.title = "Cauldet"; // a market page sets its own title once loaded
@@ -726,9 +737,20 @@ async function render(): Promise<void> {
   if (seq === renderSeq) { app.replaceChildren(view); renderBar(); }
 }
 
-// Shared links look like /m/3; the page itself routes on the part after "#".
-if (/^\/(m|g|i)\//.test(location.pathname)) history.replaceState(null, "", "/#" + location.pathname);
-window.addEventListener("hashchange", render);
+// Every page has a plain address (/m/3, /leaderboard). Older links used "/#/m/3"; they still work.
+const fromHash = () => { if (location.hash.startsWith("#/")) history.replaceState(null, "", location.hash.slice(1)); };
+fromHash();
+window.addEventListener("hashchange", () => { fromHash(); render(); });
+window.addEventListener("popstate", render);
+// Clicking a link to another page of the site swaps the page in place instead of reloading.
+document.addEventListener("click", e => {
+  if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  const a = e.target instanceof Element ? e.target.closest("a") : null;
+  const href = a?.getAttribute("href") ?? "";
+  if (!a || a.target || !href.startsWith("/") || href.startsWith("//") || /^\/(login|logout|api|og|unsubscribe)(\/|\?|$)/.test(href)) return;
+  e.preventDefault();
+  go(href);
+});
 (async () => {
   try { const r = await api<{user: User | null; email: string | null}>("/me"); user = r.user; myEmail = r.email; } catch (e) {}
   render();

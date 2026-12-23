@@ -220,6 +220,15 @@ async function run(): Promise<void> {
   check("market page carries its own preview title", page.includes('property="og:title" content="Rain tomorrow?"'), page.slice(0, 600));
   page = await fetch(BASE + `/m/${pm}`).then(x => x.text());
   check("private market page gives nothing away", !page.includes("Private question"), null);
+  for (const path of ["/leaderboard", "/groups/new", "/new/1", "/settings", "/g/1", "/i/abcdefghijklmnop"]) {
+    const res = await fetch(BASE + path);
+    check(`${path} serves the page`, res.status === 200 && (await res.text()).includes('src="/app.js"'), res.status);
+  }
+  check("an unknown address is not found", (await fetch(BASE + "/nonsense")).status === 404);
+  const signIn = await fetch(BASE + "/login?next=%2Fm%2F1", {redirect: "manual"});
+  check("sign-in returns to the page it came from", signIn.status === 302 && signIn.headers.get("Location") === "/m/1", signIn.headers.get("Location"));
+  const sneaky = await fetch(BASE + "/login?next=%2F%2Fevil.example", {redirect: "manual"});
+  check("sign-in won't redirect off the site", sneaky.headers.get("Location") === "/", sneaky.headers.get("Location"));
   check("bad unsubscribe link is refused", (await fetch(BASE + "/unsubscribe?t=nope")).status === 404);
 }
 

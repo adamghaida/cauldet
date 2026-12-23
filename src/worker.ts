@@ -973,7 +973,7 @@ async function handle(request: Request, env: Env, exec: ExecutionContext): Promi
 // has proved their email, so keep their Access token in a cookie and send them back to the page.
 async function login(request: Request, env: Env, url: URL): Promise<Response> {
   const next = url.searchParams.get("next") || "";
-  const back = "/#" + (/^\/[a-z0-9/]{0,40}$/.test(next) ? next : "/");
+  const back = /^\/[a-z0-9/]{0,40}$/.test(next) ? next : "/";
   const headers = new Headers({Location: back, "Cache-Control": "no-store"});
   if (!env.DEV_EMAIL) {
     const domain = (env.ALLOWED_DOMAIN || "cmu.edu").toLowerCase();
@@ -1175,6 +1175,9 @@ async function previewImage(env: Env, path: string, exec: ExecutionContext): Pro
   }
 }
 
+// Every address the page itself handles. Each is served the same single page.
+const APP_PAGE = /^\/((m|g|new)\/\d{1,15}|i\/[a-z]{16}|groups(\/new)?|leaderboard|portfolio|new|admin|settings|join)?$/;
+
 export default {
   async fetch(request: Request, env: Env, exec: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -1195,7 +1198,7 @@ export default {
     if (url.pathname === "/logout") return logout(env);
     if (url.pathname.startsWith("/og/")) return previewImage(env, url.pathname, exec);
     if (url.pathname.startsWith("/card/")) return cardPage(env, url.pathname);
-    if (url.pathname === "/" || /^\/(m|g|i)\/[a-z0-9]+$/.test(url.pathname)) return page(request, env, url);
+    if (APP_PAGE.test(url.pathname)) return page(request, env, url);
     return env.ASSETS.fetch(request);
   },
 } satisfies ExportedHandler<Env>;

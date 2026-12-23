@@ -186,7 +186,7 @@ async function run(): Promise<void> {
   check("concurrent settlement applies exactly once", settlements.filter(s => s.status === 200).length === 1, settlements);
   r = await call("cy", "/me");
   check("only winning outcome paid", near(r.data.user.balance, cyBefore + (settlements[0]!.status === 200 ? b.data.shares : a.data.shares / 2)), r);
-  const oversized = await call("ada", "/markets", {...create, outcomes: ["A", "B", "C", "D"]});
+  const oversized = await call("ada", "/markets", {...create, question: "Who wins the regional tournament?", outcomes: ["A", "B", "C", "D"]});
   const bobAvailable = (await call("bob", "/me")).data.user.balance;
   r = await call("bob", `/markets/${oversized.data.id}/trade`, {side: "o4", action: "buy", amount: Math.min(bobAvailable, 999)});
   check("large multi outcome buy protects the least probable outcomes", r.status === 200
@@ -240,7 +240,7 @@ async function run(): Promise<void> {
   await call("bob", `/groups/${gid}/invite`, {active: true});
   const replacement = (await call("bob", `/groups/${gid}`)).data.group.invite_code;
   const nextInvite = await fetch(BASE + `/login?next=/i/${replacement}`, {redirect: "manual"});
-  check("new invite survives the login redirect", nextInvite.headers.get("Location") === `/#/i/${replacement}`);
+  check("new invite survives the login redirect", nextInvite.headers.get("Location") === `/i/${replacement}`);
   r = await call(null, `/invites/${replacement}`);
   check("private invite preview protects group content", r.status === 200 && r.data.group.name === null, r);
   check("replacement invite accepted", replacement !== code && (await call("ada", `/invites/${replacement}/join`, {})).status === 200);
@@ -277,7 +277,7 @@ async function run(): Promise<void> {
   check("portfolio analytics are account-only", (await call(null, "/portfolio")).status === 401);
 
   // --- legacy void history is retained, but new void requests do not move funds
-  const cancellable = "/markets/" + (await call("ada", "/markets", {...create, outcomes: ["A", "B", "C"]})).data.id;
+  const cancellable = "/markets/" + (await call("ada", "/markets", {...create, question: "Who wins the autumn tournament?", outcomes: ["A", "B", "C"]})).data.id;
   await call("analyst", cancellable + "/trade", {action: "buy", side: "o3", amount: 60});
   const beforeVoid = (await call("analyst", "/me")).data.user.balance;
   r = await call("ada", cancellable + "/resolve", {outcome: "void", reason: "Tournament cancelled"});
@@ -460,6 +460,32 @@ async function run(): Promise<void> {
   await call("cy", `/groups/${gid}/leave`, {});
   check("leaving a group removes both chat permissions", (await call("cy", groupChat)).status === 404
     && (await call("cy", groupChat, {message: "Hello"})).status === 404);
+
+  // --- upstream discussion, plain URLs and binary sub-markets
+  const createBinary = (question: string) => call("bob", "/markets", {question, description: "Official results.", closes_at: closes});
+  const parentId = (await createBinary("Will the engineering fair happen?")).data.id;
+  const parent = "/markets/" + parentId;
+  check("near-identical open question is rejected", (await createBinary("Will the ENGINEERING FAIR happen!")).status === 409);
+  const data = {question: "Will it be outdoors?", description: "Use the venue in the official schedule."};
+  check("only the creator can add a sub-market", (await call("cy", parent + "/submarkets", data)).status === 403);
+  const childId = (await call("bob", parent + "/submarkets", data)).data.id;
+  const child = "/markets/" + childId;
+  check("sub-market links to its parent", (await call(null, child)).data.parent?.id === parentId
+    && (await call(null, parent)).data.children?.[0]?.id === childId);
+  await call("cy", child + "/trade", {side: "no", action: "buy", amount: 25});
+  const childHolding = (await call("cy", child)).data.position.no;
+  const balanceBefore = (await call("cy", "/me")).data.user.balance;
+  await call("ada", parent + "/resolve", {outcome: "no"});
+  check("No settlement pays a sub-market's winning No shares", (await call(null, child)).data.market.outcome === "no"
+    && near((await call("cy", "/me")).data.user.balance, balanceBefore + childHolding));
+  await call("cy", "/settings", {anonymous_mode: true});
+  const comment = await call("cy", child + "/comments", {body: "<b>My evidence</b>"});
+  const thread = (await call(null, child)).data.comments;
+  check("public comments preserve text and hide anonymous authors", thread[0]?.body === "<b>My evidence</b>" && thread[0]?.name === null);
+  check("only authorized accounts can delete a comment", (await call("bob", `/comments/${comment.data.id}/delete`, {})).status === 404
+    && (await call("cy", `/comments/${comment.data.id}/delete`, {})).status === 200);
+  const faq = await fetch(BASE + "/faq");
+  check("plain FAQ address serves the app shell", faq.ok && (await faq.text()).includes('id="faq-page"'));
 
   // --- pages
   let page = await fetch(BASE + "/m/1").then(x => x.text());

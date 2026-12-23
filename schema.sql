@@ -23,7 +23,9 @@ CREATE TABLE IF NOT EXISTS markets (
     closes_at REAL NOT NULL, created REAL NOT NULL, resolved_at REAL,
     version INTEGER NOT NULL DEFAULT 0,
     outcomes_json TEXT, void_reason TEXT,
-    group_id INTEGER);  -- NULL = a campus-wide market
+    group_id INTEGER,  -- NULL = a campus-wide market
+    multi INTEGER NOT NULL DEFAULT 0, parent_id INTEGER, answer TEXT);
+CREATE INDEX IF NOT EXISTS markets_parent ON markets (parent_id);
 CREATE TABLE IF NOT EXISTS positions (
     user_id INTEGER NOT NULL, market_id INTEGER NOT NULL,
     yes REAL NOT NULL DEFAULT 0 CHECK (yes >= -0.000001),
@@ -35,7 +37,8 @@ CREATE TABLE IF NOT EXISTS trades (
     p_yes_after REAL NOT NULL, ts REAL NOT NULL,
     anonymous INTEGER NOT NULL DEFAULT 0 CHECK (anonymous IN (0, 1)),
     prices_after_json TEXT,
-    peer INTEGER NOT NULL DEFAULT 0 CHECK (peer IN (0, 1)));
+    peer INTEGER NOT NULL DEFAULT 0 CHECK (peer IN (0, 1)),
+    flat REAL NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS trades_market ON trades (market_id, id);
 CREATE TABLE IF NOT EXISTS outcome_positions (
     user_id INTEGER NOT NULL, market_id INTEGER NOT NULL, outcome_id TEXT NOT NULL,
@@ -60,6 +63,12 @@ CREATE TABLE IF NOT EXISTS group_members (
     group_id INTEGER NOT NULL, user_id INTEGER NOT NULL, joined REAL NOT NULL,
     PRIMARY KEY (group_id, user_id));
 CREATE INDEX IF NOT EXISTS group_members_user ON group_members (user_id);
+-- The discussion under each market.
+CREATE TABLE IF NOT EXISTS comments (
+    id INTEGER PRIMARY KEY, market_id INTEGER NOT NULL REFERENCES markets (id), user_id INTEGER NOT NULL REFERENCES users (id),
+    body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1000), created REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS comments_market ON comments (market_id, id);
+CREATE INDEX IF NOT EXISTS comments_user ON comments (user_id, created);
 -- Link-preview pictures, kept so each is rendered once per change. id 0 is the site's own card;
 -- otherwise the market id. `sig` records what the picture shows, to tell when it is out of date.
 CREATE TABLE IF NOT EXISTS cards (id INTEGER PRIMARY KEY, sig TEXT NOT NULL, png BLOB NOT NULL, made REAL NOT NULL);

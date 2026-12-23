@@ -133,6 +133,17 @@ people you follow. Anonymous trades are excluded. Accounts in anonymous mode
 are hidden from other people's connection lists until they make their
 profiles public again.
 
+## Market discussion and sub-markets
+
+Markets include a discussion. Comments from accounts in anonymous mode are
+shown as anonymous. Authors, the site admin, and authorized group owners can
+moderate comments.
+
+A creator can add Yes/No sub-markets to an open Yes/No market. Resolving the
+parent as No settles its open sub-markets as No. Older linked-answer markets
+keep their existing child positions and settle the winning answer Yes and
+the other open answers No.
+
 ## Multiple outcomes
 
 A multi-outcome market offers 3–12 named, mutually exclusive outcomes in a
@@ -200,9 +211,14 @@ Messages from accounts in anonymous mode appear under “Anonymous.”
 Back up the D1 database and confirm the database binding points to your
 installation. On a database already using migrations 001–003, apply each
 migration from 004 through 017 once in numeric order before deploying the
-Worker. Repeat the checks against a staging copy before targeting production.
+Worker. The overlapping numbers 004–006 belong to distinct files from each
+branch. Apply each unapplied filename once. Databases already on upstream main
+already have `004-comments.sql`, `005-limit-buys.sql` and `006-answers.sql`.
+Databases already on the PR branch need those three upstream files. Repeat
+the checks against a staging copy before targeting production.
 
 ```sh
+# Use this complete list only for a database that has applied 001–003.
 for migration in migrations/00[4-9]-*.sql migrations/01[0-7]-*.sql; do
   npx wrangler d1 execute polycmu --remote --file="$migration" || exit 1
 done

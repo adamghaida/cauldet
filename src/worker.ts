@@ -28,6 +28,7 @@ interface UserRow {
 interface MarketRow {
   id: number; question: string; description: string; creator_id: number; b: number; q_yes: number; q_no: number;
   outcomes_json: string | null;
+  multi: number; parent_id: number | null; answer: string | null;
   status: "open" | "resolved" | "void"; outcome: string | null; void_reason: string | null; closes_at: number; created: number; resolved_at: number | null;
   version: number; group_id: number | null;
   creator: string; group_name: string | null; group_private: number | null; group_owner: number | null;
@@ -201,6 +202,7 @@ function marketJson(m: MarketRow) {
     status: m.status, outcome: m.outcome, closes_at: m.closes_at, created: m.created, b: m.b,
     resolved_at: m.resolved_at, void_reason: m.void_reason,
     type: m.outcomes_json ? "multi" : "binary",
+    linked_answers: !!m.multi, parent_id: m.parent_id,
     outcomes: outcomes.map((o, i) => ({...o, price: values[i]!})),
     q_yes: m.q_yes, q_no: m.q_no, p_yes: m.outcomes_json ? null : values[0],
     volume: m.volume, traders: m.traders,
@@ -306,7 +308,7 @@ async function me(ctx: Ctx) {
 }
 
 async function listMarkets(ctx: Ctx) {
-  const {results} = await ctx.db.prepare(MARKET_SELECT + " WHERE " + VISIBLE +
+  const {results} = await ctx.db.prepare(MARKET_SELECT + " WHERE m.parent_id IS NULL AND " + VISIBLE +
     " ORDER BY m.status = 'open' DESC, m.created DESC").bind(uidOf(ctx)).all<MarketRow>();
   return {markets: results.map(marketJson)};
 }
@@ -330,10 +332,28 @@ async function marketDetail(ctx: Ctx, id: number) {
   ]);
   const m = record!.results[0];
   if (!m) throw new ApiError(404, "No such market.");
+  const [children, parent, comments] = await db.batch<MarketRow & {body: string; name: string | null; own: number; ts: number}>([
+    db.prepare(MARKET_SELECT + " WHERE m.parent_id = ? AND " + VISIBLE + " ORDER BY m.id").bind(id, uid),
+    visibleMarket(db, m.parent_id ?? -1, uid),
+    db.prepare(`SELECT * FROM (
+      SELECT c.id, c.body, c.created AS ts, c.user_id = ?1 AS own,
+        CASE WHEN u.anonymous_mode = 0 THEN u.name END AS name
+      FROM comments c JOIN users u ON u.id = c.user_id
+      WHERE c.market_id = ?2 ORDER BY c.id DESC LIMIT 200
+    ) ORDER BY id`).bind(uid, id),
+  ]);
   const market = marketJson(m);
+  const moderator = !!ctx.user && (!!ctx.user.is_admin || m.group_owner === uid);
   const held = Object.fromEntries(pos!.results.map(row => [String(row.outcome_id), Number(row.shares)]));
   return {
     market,
+    children: children!.results.map(child => ({id: child.id, name: child.answer ?? child.question,
+      price: priceYes(child.b, child.q_yes, child.q_no), status: child.status, outcome: child.outcome})),
+    parent: parent!.results[0] ? {id: parent!.results[0].id, question: parent!.results[0].question} : null,
+    can_add_submarket: m.parent_id === null && !m.multi && !m.outcomes_json && m.status === "open"
+      && m.closes_at > now() && m.creator_id === uid,
+    comments: comments!.results.map(c => ({id: c.id, body: c.body, ts: c.ts, name: c.name,
+      can_delete: moderator || !!c.own})),
     can_resolve: !!ctx.user && (!!ctx.user.is_admin || m.group_owner === ctx.user.id),
     history: [
       ...(hist!.results.length <= 1000 ? [{ts: m.created, p: m.outcomes_json ? null : .5,
@@ -379,6 +399,13 @@ async function createMarket(ctx: Ctx, data: Body) {
       "SELECT 1 FROM group_members WHERE group_id = ? AND user_id = ?").bind(groupId, user.id).first();
     if (!member) throw new ApiError(403, "Join that group before adding a market to it.");
   }
+  const {results: existing} = await ctx.db.prepare(
+    "SELECT question FROM markets WHERE status = 'open' AND parent_id IS NULL AND group_id IS ?")
+    .bind(groupId).all<{question: string}>();
+  const normalized = plainQuestion(question);
+  if (existing.some(row => plainQuestion(row.question) === normalized)) {
+    throw new ApiError(409, "There is already an open market asking this question.");
+  }
   const res = await ctx.db.prepare(
     `INSERT INTO markets (question, description, creator_id, b, closes_at, created, group_id, outcomes_json)
       SELECT ?, ?, ?3, ?, ?, ?, ?7, ? WHERE ?7 IS NULL OR EXISTS
@@ -388,6 +415,58 @@ async function createMarket(ctx: Ctx, data: Body) {
   ctx.later(notifyNewMarket(ctx.env, ctx.db, res.meta.last_row_id));
   if (!ctx.env.DEV_EMAIL) ctx.later(prepareCard(ctx.env, res.meta.last_row_id)); // not in local development: it starts a browser
   return {id: res.meta.last_row_id};
+}
+
+const plainQuestion = (q: string) => q.normalize("NFKD").replace(/\p{M}/gu, "")
+  .toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
+async function addSubmarket(ctx: Ctx, id: number, data: Body) {
+  const {db} = ctx, uid = account(ctx).id;
+  const answer = textField(data, "question", 1, 160, "Sub-market question");
+  const description = textField(data, "description", 1, 2000, "Resolution criteria");
+  return withRetry(async () => {
+    const m = await getMarket(db, id, uid);
+    if (m.creator_id !== uid) throw new ApiError(403, "Only the creator can add a sub-market.");
+    if (m.multi || m.outcomes_json || m.parent_id !== null || m.status !== "open") {
+      throw new ApiError(400, "Sub-markets require an open Yes/No market.");
+    }
+    if (m.closes_at <= now()) throw new ApiError(400, "Trading has closed on this market.");
+    const {results} = await db.prepare("SELECT answer FROM markets WHERE parent_id = ?").bind(id).all<{answer: string}>();
+    if (results.length >= MAX_OUTCOMES || results.some(row => plainQuestion(row.answer) === plainQuestion(answer))) {
+      throw new ApiError(409, "This sub-market already exists or the maximum has been reached.");
+    }
+    const [, inserted] = await db.batch([
+      guard(db, id, m.version, uid, true),
+      db.prepare(`INSERT INTO markets (question, description, creator_id, b, closes_at, created, group_id, parent_id, answer)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .bind(m.question + " — " + answer, description, uid, LIQUIDITY, m.closes_at, now(), m.group_id, id, answer),
+      db.prepare("UPDATE markets SET version = version + 1 WHERE id = ?").bind(id),
+    ]);
+    return {id: inserted!.meta.last_row_id};
+  });
+}
+
+async function addComment(ctx: Ctx, id: number, data: Body) {
+  const {db} = ctx, uid = account(ctx).id;
+  const body = textField(data, "body", 1, 1000, "Comment");
+  await getMarket(db, id, uid);
+  const result = await db.prepare(`INSERT INTO comments (market_id, user_id, body, created)
+    SELECT m.id, ?2, ?3, ?4 FROM markets m LEFT JOIN groups g ON g.id = m.group_id
+    WHERE m.id = ?1 AND ${visibleTo("?2")} AND
+    (SELECT COUNT(*) FROM comments WHERE user_id = ?2 AND created > ?4 - 600) < 10`)
+    .bind(id, uid, body, now()).run();
+  if (!result.meta.changes) throw new ApiError(429, "Couldn't post the comment. Check access or try again later.");
+  return {id: result.meta.last_row_id};
+}
+
+async function deleteComment(ctx: Ctx, id: number) {
+  const {db} = ctx, user = account(ctx);
+  const result = await db.prepare(`DELETE FROM comments WHERE id = ?1 AND EXISTS (
+    SELECT 1 FROM markets m LEFT JOIN groups g ON g.id = m.group_id WHERE m.id = comments.market_id
+    AND ${visibleTo("?2")} AND (comments.user_id = ?2 OR g.owner_id = ?2 OR ?3)
+  )`).bind(id, user.id, user.is_admin).run();
+  if (!result.meta.changes) throw new ApiError(404, "Comment unavailable.");
+  return {ok: true};
 }
 
 async function trade(ctx: Ctx, id: number, data: Body) {
@@ -400,7 +479,7 @@ async function trade(ctx: Ctx, id: number, data: Body) {
 
   const fill = await withRetry(async () => {
     const m = await getMarket(db, id, uid);
-    if (m.status !== "open") throw new ApiError(400, "Trading has ended on this market.");
+    if (m.multi || m.status !== "open") throw new ApiError(400, "Trading is unavailable on this market.");
     if (m.closes_at <= now()) throw new ApiError(400, "Trading has closed on this market.");
     const outcomes = options(m), index = outcomes.findIndex(o => o.id === side);
     const choice = outcomes[index];
@@ -486,20 +565,30 @@ async function resolve(ctx: Ctx, id: number, data: Body) {
       throw new ApiError(403, m.group_id ? "Only the group's owner or the admin can resolve this." : "Only the admin can resolve markets.");
     }
     if (m.status !== "open") throw new ApiError(400, "Already resolved.");
-    const choices = options(m);
-    if (!choices.some(o => o.id === outcome)) throw new ApiError(400, "Unknown outcome.");
-    const payout = db.prepare(`WITH amounts AS (
-      SELECT user_id, SUM(shares * CASE WHEN outcome_id = ?2 THEN 1 ELSE 0 END) AS credits
-      FROM (${POSITION_SELECT}) WHERE market_id = ?1 GROUP BY user_id
+    if (!m.multi && !options(m).some(o => o.id === outcome)) throw new ApiError(400, "Unknown outcome.");
+    const children = m.multi || outcome === "no"
+      ? (await db.prepare("SELECT id, version, status, outcome FROM markets WHERE parent_id = ?").bind(id)
+        .all<Pick<MarketRow, "id" | "version" | "status" | "outcome">>()).results : [];
+    const open = children.filter(child => child.status === "open");
+    if (m.multi && (!children.some(child => String(child.id) === outcome && (child.status === "open" || child.outcome === "yes"))
+        || children.some(child => child.outcome === "yes" && String(child.id) !== outcome))) {
+      throw new ApiError(400, "Choose a valid winning answer.");
+    }
+    const affected = [{id, version: m.version, winner: m.multi ? null : outcome}, ...open.map(child => ({
+      id: child.id, version: child.version, winner: m.multi && String(child.id) === outcome ? "yes" : "no",
+    }))];
+    const ts = now();
+    await db.batch(affected.flatMap(row => [
+      guard(db, row.id, row.version, user.id),
+      db.prepare(`WITH amounts AS (
+        SELECT user_id, SUM(shares) AS credits FROM (${POSITION_SELECT})
+        WHERE market_id = ?1 AND outcome_id = ?2 GROUP BY user_id
       ) UPDATE users SET balance = balance + (SELECT credits FROM amounts WHERE user_id = users.id)
-        WHERE id IN (SELECT user_id FROM amounts)`).bind(id, outcome);
-    await db.batch([
-      guard(db, id, m.version, user.id),
-      payout,
+        WHERE id IN (SELECT user_id FROM amounts)`).bind(row.id, row.winner),
       db.prepare("UPDATE markets SET status = 'resolved', outcome = ?, resolved_at = ?, version = version + 1 WHERE id = ?")
-        .bind(outcome, now(), id),
-    ]);
-    ctx.later(notifyResolved(ctx.env, ctx.db, id));
+        .bind(row.winner, ts, row.id),
+    ]));
+    for (const row of affected) if (row.winner) ctx.later(notifyResolved(ctx.env, db, row.id));
     return {ok: true};
   });
 }
@@ -1225,6 +1314,9 @@ const ROUTES: Route[] = [ // method, path pattern, handler, who
   ["GET", /^\/api\/markets\/(\d+)$/, marketDetail, PUBLIC],
   ["POST", /^\/api\/markets\/(\d+)\/trade$/, trade, ACCOUNT],
   ["POST", /^\/api\/markets\/(\d+)\/resolve$/, resolve, ACCOUNT],
+  ["POST", /^\/api\/markets\/(\d+)\/submarkets$/, addSubmarket, ACCOUNT],
+  ["POST", /^\/api\/markets\/(\d+)\/comments$/, addComment, ACCOUNT],
+  ["POST", /^\/api\/comments\/(\d+)\/delete$/, deleteComment, ACCOUNT],
   ["POST", /^\/api\/markets\/(\d+)\/reputation-vote$/, rateSettlement, ACCOUNT],
   ["POST", /^\/api\/markets\/(\d+)\/settlement-report$/, reportSettlement, ACCOUNT],
   ["POST", /^\/api\/markets\/(\d+)\/reputation-report$/, reportReputation, ACCOUNT],
@@ -1315,7 +1407,7 @@ async function handle(request: Request, env: Env, exec: ExecutionContext): Promi
 // has proved their email, so keep their Access token in a cookie and send them back to the page.
 async function login(request: Request, env: Env, url: URL): Promise<Response> {
   const next = url.searchParams.get("next") || "";
-  const back = "/#" + (/^\/[a-z0-9/]{0,64}$/.test(next) ? next : "/");
+  const back = /^\/(?!\/)[a-z0-9/]{0,64}$/.test(next) ? next : "/";
   const headers = new Headers({Location: back, "Cache-Control": "no-store"});
   if (!env.DEV_EMAIL) {
     const domain = (env.ALLOWED_DOMAIN || "cmu.edu").toLowerCase();
@@ -1524,7 +1616,9 @@ export default {
     if (url.pathname === "/logout") return logout(env);
     if (url.pathname.startsWith("/og/")) return previewImage(env, url.pathname, exec);
     if (url.pathname.startsWith("/card/")) return cardPage(env, url.pathname);
-    if (url.pathname === "/" || /^\/(m|g|i)\/[a-z0-9]+$/.test(url.pathname)) return page(request, env, url);
+    if (/^\/((m|g|u|new)\/\d+|i\/(t[a-f0-9]{48}|[a-z]{16})|groups(\/new)?|people(\/following)?|leaderboard|portfolio|new|admin|settings|join|faq)?$/.test(url.pathname)) {
+      return page(request, env, url);
+    }
     return env.ASSETS.fetch(request);
   },
 } satisfies ExportedHandler<Env>;

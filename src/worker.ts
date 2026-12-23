@@ -520,7 +520,9 @@ async function trade(ctx: Ctx, id: number, data: Body) {
       if (fill.credits < .01) throw new ApiError(400, "This outcome is at the market's price limit.");
       ({shares, credits, moved, flat} = fill);
     } else {
-      if (amount < .01) throw new ApiError(400, "Enter how many shares to sell (at least 0.01).");
+      // At least 0.01 shares, unless it is everything they hold: a smaller leftover must stay sellable,
+      // or it would block them from buying the other side.
+      if (amount < .01 && amount < held - 1e-9) throw new ApiError(400, "Enter how many shares to sell (at least 0.01).");
       if (amount > held + 1e-6) throw new ApiError(400, `You only have available ${held.toFixed(2)} ${choice.name} shares.`);
       const fill = sellFill(m.b, values, index, Math.min(amount, held));
       shares = -fill.shares; credits = -fill.credits; moved = -fill.moved;

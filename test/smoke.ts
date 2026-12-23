@@ -512,6 +512,16 @@ async function run(): Promise<void> {
   r = await call("gus", `/markets/${lm}/trade`, {side: "o1", action: "buy", amount: 900});
   check("with three or more outcomes a buy still stops at the limit", r.status === 200 && r.data.unspent > 100 && r.data.warning === null, r);
 
+  // --- a leftover under 0.01 shares can still be sold, so it never blocks the other side
+  r = await call("bob", "/markets", {question: "Dust check?", description: "", closes_at: closes}); const dust = r.data.id;
+  r = await call("gus", `/markets/${dust}/trade`, {side: "no", action: "buy", amount: 5}); const gusNo = r.data.shares;
+  r = await call("gus", `/markets/${dust}/trade`, {side: "no", action: "sell", amount: gusNo - .007}); check("sell all but a sliver", r.status === 200, r);
+  r = await call("gus", `/markets/${dust}/trade`, {side: "yes", action: "buy", amount: 5}); check("the sliver still counts as a position", r.status === 400, r);
+  r = await call("gus", `/markets/${dust}/trade`, {side: "no", action: "sell", amount: .003}); check("part of a sliver is too small to sell", r.status === 400, r);
+  const sliver = (await call("gus", `/markets/${dust}`)).data.position.no;
+  r = await call("gus", `/markets/${dust}/trade`, {side: "no", action: "sell", amount: sliver}); check("but all of it can be sold", r.status === 200, r);
+  r = await call("gus", `/markets/${dust}/trade`, {side: "yes", action: "buy", amount: 5}); check("which frees the other side", r.status === 200, r);
+
   // --- one position per yes/no market
   r = await call("bob", "/markets", {question: "Hedge check?", description: "", closes_at: closes}); const hedge = r.data.id;
   r = await call("cy", `/markets/${hedge}/trade`, {side: "yes", action: "buy", amount: 10}); check("buy one side", r.status === 200, r);

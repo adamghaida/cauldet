@@ -386,14 +386,14 @@ async function marketView(id: string): Promise<HTMLElement> {
       const v = parseFloat(input.value);
       err.textContent = "";
       go.disabled = submitting || !Number.isFinite(v) || (state.action === "buy" ? v < 1 || v > me.balance || !canBuy
-        : v < .01 || v > held + 1e-6);
+        : (v < .01 && v < held - 1e-9) || v > held + 1e-6);
       if (!Number.isFinite(v) || v <= 0) { preview.replaceChildren(); return; }
       if (state.action === "buy" && (v < 1 || v > me.balance)) {
         preview.textContent = v < 1 ? "Enter at least 1 credit." : "Amount exceeds your available balance.";
         return;
       }
-      if (state.action === "sell" && (v < .01 || v > held + 1e-6)) {
-        preview.textContent = v < .01 ? "Enter at least 0.01 shares." : "Quantity exceeds your position.";
+      if (state.action === "sell" && ((v < .01 && v < held - 1e-9) || v > held + 1e-6)) {
+        preview.textContent = v <= held + 1e-6 ? "Enter at least 0.01 shares, or sell all." : "Quantity exceeds your position.";
         return;
       }
       if (state.action === "buy") {
